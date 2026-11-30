@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#F7F4EE">
+<meta name="color-scheme" content="light">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="影匣">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>影匣 · 本地影像</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div class="stage">
+  <div class="app" id="app">
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="seal" aria-hidden="true"><img src="./icons/icon-192.png" alt=""></div>
+        <div class="brand-text">
+          <h1>影匣</h1>
+          <p id="brandSub">仅本机 · 0 段影像</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button class="size-btn" id="sizeBtn" aria-label="调整影像显示大小">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>
+          <span>大小</span>
+        </button>
+        <button class="round-btn" id="searchBtn" aria-label="搜索关键词">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/></svg>
+        </button>
+        <button class="round-btn" id="settingsBtn" aria-label="设置">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h9M17.5 7H20M4 17h2.5M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="8.5" cy="17" r="2.2"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="pinrail" id="pinrail" hidden>
+      <span class="pinrail-label">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3h5l-.7 7 3.7 3v1.5H6.5V13l3.7-3-.7-7Z"/><path d="M12 14.5V21"/></svg>
+        置顶
+      </span>
+      <div class="pinrail-scroll" id="pinrailScroll"></div>
+    </div>
+
+    <main class="feed" id="feed" aria-live="polite"></main>
+
+    <div class="composer" id="composer">
+      <div class="kw-suggest" id="kwSuggest" hidden></div>
+      <div class="pending" id="pending" hidden>
+        <div class="pending-head">
+          <span id="pendingCount">已选 0 项</span>
+          <button id="clearPending" class="link-btn">清空</button>
+        </div>
+        <div class="pending-strip" id="pendingStrip"></div>
+      </div>
+      <div class="composer-row">
+        <button class="attach-btn" id="attachBtn" aria-label="添加照片或视频">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <div class="kw-field" id="kwField" data-placeholder="关键词，如：海边 日落">
+          <div class="kw-chips" id="kwChips"></div>
+          <input id="kwInput" type="text" placeholder="关键词，如：海边 日落" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="关键词">
+        </div>
+        <button class="send-btn" id="sendBtn" disabled aria-label="保存">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <section class="overlay search-view" id="searchView" hidden aria-label="搜索影像">
+      <div class="search-head">
+        <button class="icon-plain" id="searchBack" aria-label="返回">
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <label class="search-box">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/></svg>
+          <input id="searchInput" type="search" placeholder="搜关键词，如：海边" autocomplete="off" enterkeyhint="search" aria-label="搜索关键词">
+          <button type="button" id="searchClear" class="clear-btn" hidden aria-label="清除">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+          </button>
+        </label>
+      </div>
+      <div class="search-body" id="searchBody"></div>
+    </section>
+
+    <section class="viewer" id="viewer" hidden aria-label="影像详情">
+      <div class="viewer-top">
+        <button class="v-btn" id="viewerClose" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+        <div class="v-heading" id="viewerHeading">影像</div>
+        <div class="v-top-actions">
+          <button class="v-btn" id="viewerRotateBtn" aria-label="切换横竖屏">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.2-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.2 4.9L20 16"/><path d="M20 20v-4h-4"/></svg>
+          </button>
+          <button class="v-btn" id="viewerPinBtn" aria-label="置顶">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3h5l-.7 7 3.7 3v1.5H6.5V13l3.7-3-.7-7Z"/><path d="M12 14.5V21"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="viewer-hint" id="viewerHint" hidden></div>
+      <div class="viewer-hud" id="viewerHud" hidden></div>
+      <div class="viewer-stage" id="viewerStage"></div>
+      <div class="viewer-info" id="viewerInfo"></div>
+    </section>
+
+    <div class="backdrop" id="backdrop" hidden></div>
+    <div class="sheet" id="sheet" hidden role="dialog" aria-modal="true">
+      <div class="sheet-grab" aria-hidden="true"></div>
+      <div id="sheetBody"></div>
+    </div>
+    <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
+
+    <section class="lockscreen" id="lockScreen" hidden aria-label="密码锁">
+      <div class="lock-panel">
+        <div class="lock-badge" aria-hidden="true">
+          <img src="./icons/icon-192.png" alt="">
+        </div>
+        <h2 id="lockTitle">输入密码</h2>
+        <p id="lockSub">输入 4 位数字解锁</p>
+        <div class="lock-dots" id="lockDots" aria-hidden="true"></div>
+        <p class="lock-error" id="lockError" hidden role="alert"></p>
+        <div class="lock-pad" id="lockPad"></div>
+        <button class="lock-link" id="lockForgot" type="button">忘记密码？</button>
+        <button class="lock-link" id="lockCancel" type="button" hidden>取消</button>
+      </div>
+      <div class="lock-help" id="lockHelp" hidden></div>
+    </section>
+
+    <input type="file" id="fileInput" accept="image/*,video/*" multiple hidden>
+  </div>
+</div>
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+# 安卓签名密钥：公开仓库不包含，缺失时 build_apk.py 会自动生成新的
+android/keystore/
+
+# 构建中间产物
+android/build/
+
+# 旧备份目录（可能含私人影像）
+backup/
