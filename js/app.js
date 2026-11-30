@@ -1351,6 +1351,29 @@ function applyViewerBrightness() {
   media.style.filter = value < 0.99 ? `brightness(${value})` : '';
 }
 
+function toggleViewerPlayback() {
+  const video = viewerStage.querySelector('video');
+  if (!video) return;
+  if (video.paused) {
+    video.play().catch(() => { /* 自动播放被拦截时静默失败 */ });
+  } else {
+    video.pause();
+  }
+}
+
+function seekViewerBy(seconds) {
+  const video = viewerStage.querySelector('video');
+  if (!video) return;
+  const total = Number.isFinite(video.duration) ? video.duration : 0;
+  const target = total > 0
+    ? Math.max(0, Math.min(total, video.currentTime + seconds))
+    : Math.max(0, video.currentTime + seconds);
+  try {
+    video.currentTime = target;
+  } catch (err) { /* 元数据未就绪时忽略 */ }
+  showViewerHint(seconds < 0 ? '快退 3 秒' : '快进 3 秒');
+}
+
 function onViewerPointerDown(event) {
   if (state.viewerSwitching || !state.viewerId) return;
   if (event.pointerType === 'mouse' && event.button !== 0) return;
