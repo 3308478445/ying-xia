@@ -56,7 +56,7 @@
 
 ### 方式二：安卓 App
 
-1. 下载并安装 [`dist/`](dist/) 目录中的最新 APK（当前为 `yingxia-3.8.apk`，Android 10 及以上）
+1. 下载并安装 [`dist/`](dist/) 目录中的最新 APK（Android 10 及以上）
 2. 打开即用，网页资源已打包在 App 内，不需要电脑，也不访问外网
 3. 数据保存在 App 自己的 WebView 存储中；卸载 App 会一并清除
 
