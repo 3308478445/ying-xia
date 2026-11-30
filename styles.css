@@ -369,31 +369,16 @@ img, svg, video { max-width: 100%; }
 }
 .media .ph em { font-style: normal; font-size: 9px; letter-spacing: 0.16em; }
 
-.media .play {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  width: 46px;
-  height: 46px;
-  padding-left: 3px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: rgba(18, 27, 22, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.42);
-  -webkit-backdrop-filter: blur(7px);
-  backdrop-filter: blur(7px);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
-  transition: transform 0.18s ease;
-}
-.media .dur {
+/* 视频角标：小三角 + 时长，右下角一颗胶囊 */
+.media .vtag {
   position: absolute;
   right: 7px;
   bottom: 7px;
-  padding: 2px 6px;
-  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px 3px 6px;
+  border-radius: 7px;
   background: rgba(10, 15, 12, 0.62);
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
@@ -403,6 +388,8 @@ img, svg, video { max-width: 100%; }
   letter-spacing: 0.03em;
   font-variant-numeric: tabular-nums;
 }
+.media .vtag .ic { display: block; }
+.media .vtag b { font-weight: 500; }
 .pin-flag {
   position: absolute;
   left: 7px;
@@ -1036,6 +1023,7 @@ img, svg, video { max-width: 100%; }
   align-items: center;
   justify-content: center;
   padding-top: 56px;
+  overflow: hidden;
   background: #0A0E0C;
 }
 .viewer-stage video {
@@ -1045,6 +1033,16 @@ img, svg, video { max-width: 100%; }
   max-height: 100%;
   object-fit: contain;
   background: #000;
+}
+/* 旋转 90° 时解除缩放限制，否则横屏视频会被 max-* 压扁 */
+.viewer-stage video.media-rotated,
+.viewer-stage img.media-rotated {
+  max-width: none;
+  max-height: none;
+}
+/* 全屏铺满：视频按 cover 填满整屏（边缘允许裁切），旋转视频由 JS 计算 */
+.viewer.fullscreen .viewer-stage video {
+  object-fit: cover;
 }
 .viewer-stage img {
   display: block;
@@ -1274,7 +1272,6 @@ img, svg, video { max-width: 100%; }
   .res-card:hover img { transform: scale(1.04); }
   .pin-chip:hover { border-color: var(--line-strong); }
   .cloud button:hover { border-color: var(--line-strong); }
-  .media:hover .play { transform: translate(-50%, -50%) scale(1.04); }
 }
 
 @media (prefers-reduced-motion: reduce) {

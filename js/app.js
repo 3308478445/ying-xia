@@ -469,7 +469,7 @@ function renderGroup(group, items) {
       ${thumb
         ? `<img src="${thumb}" alt="" loading="lazy" decoding="async">`
         : `<span class="ph">${icon(item.type === 'file' ? 'file' : video ? 'film' : 'image', 22)}<em>${typeNoun(item.type)}</em></span>`}
-      ${video ? `<span class="play">${icon('play', 15)}</span>${item.duration > 0 ? `<span class="dur">${fmtDur(item.duration)}</span>` : ''}` : ''}
+      ${video ? `<span class="vtag">${icon('play', 9)}${item.duration > 0 ? `<b>${fmtDur(item.duration)}</b>` : ''}</span>` : ''}
     </button>`;
   };
 
@@ -526,7 +526,7 @@ function renderMsg(item) {
         ${thumb
           ? `<img src="${thumb}" alt="" loading="lazy" decoding="async">`
           : `<span class="ph">${icon(isFile ? 'file' : isVideo ? 'film' : 'image', 26)}<em>${isFile ? (extensionLabel(item.name) || '文件') : noun}</em>${isFile ? `<b>${escapeHtml(item.name || '未命名文件')}</b>` : ''}</span>`}
-        ${isVideo ? `<span class="play">${icon('play', 16)}</span>${dur ? `<span class="dur">${dur}</span>` : ''}` : ''}
+        ${isVideo ? `<span class="vtag">${icon('play', 9)}${dur ? `<b>${dur}</b>` : ''}</span>` : ''}
         ${item.pinned ? `<span class="pin-flag">${icon('pin', 10)}置顶</span>` : ''}
       </button>
       ${isVideo && !thumb ? `<button class="cover-add" data-cover="${item.id}" aria-label="为这段视频添加封面">${icon('image', 11)}加封面</button>` : ''}
@@ -1586,11 +1586,18 @@ function applyViewerRotation() {
   const vw = Number(item.width) || media.videoWidth || media.naturalWidth || 720;
   const vh = Number(item.height) || media.videoHeight || media.naturalHeight || 1280;
   const rect = viewerStage.getBoundingClientRect();
-  const availW = Math.max(120, rect.width - 20);
-  const availH = Math.max(120, rect.height - 72);
-  const scale = Math.min(availW / vh, availH / vw);
+  const fullscreen = state.viewerFullscreen;
+  // 全屏时控件浮层盖在视频上，整个舞台都可用；普通模式留出边距
+  const availW = fullscreen ? rect.width : Math.max(120, rect.width - 20);
+  const availH = fullscreen ? rect.height : Math.max(120, rect.height - 72);
+  // 全屏铺满屏幕（允许裁切边缘），普通模式完整显示
+  const scale = fullscreen
+    ? Math.max(availW / vh, availH / vw)
+    : Math.min(availW / vh, availH / vw);
 
-  // 旋转后视觉宽高互换：先按未旋转的比例定 CSS 尺寸，再转 90°
+  // 旋转后视觉宽高互换：先按未旋转的比例定 CSS 尺寸，再转 90°。
+  // media-rotated 解除 max-width/max-height 限制，否则横屏视频会被压扁
+  media.classList.add('media-rotated');
   media.style.width = `${Math.max(1, Math.round(vw * scale))}px`;
   media.style.height = `${Math.max(1, Math.round(vh * scale))}px`;
   media.style.transform = 'rotate(90deg)';
@@ -1598,6 +1605,7 @@ function applyViewerRotation() {
 
 function clearViewerRotation() {
   viewerStage.querySelectorAll('.v-video-wrap video, .viewer-stage > img').forEach((media) => {
+    media.classList.remove('media-rotated');
     media.style.width = '';
     media.style.height = '';
     media.style.transform = '';
@@ -3969,29 +3977,10 @@ function bindEvents() {
   feed.addEventListener('touchstart', () => { scrollRestoreToken += 1; }, { passive: true });
 
   viewerStage.addEventListener('pointerdown', onViewerPointerDown);
-  const applySingleViewerTap = (event) => {
+  // 单击：点空白或点视频内容都切换控件显隐（全屏铺满后没有留黑区，
+  // 必须允许点视频本体调出控件；双击播放/快进快退由上层双击逻辑处理）
+  const applySingleViewerTap = () => {
     if (viewer.hidden || !state.viewerId) return;
-
-    const video = viewerStage.querySelector('video');
-    if (video && event.target === video) {
-      const rect = video.getBoundingClientRect();
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      let inside = true;
-
-      if (vw && vh && rect.width && rect.height) {
-        const scale = Math.min(rect.width / vw, rect.height / vh);
-        const renderedW = vw * scale;
-        const renderedH = vh * scale;
-        const left = rect.left + (rect.width - renderedW) / 2;
-        const top = rect.top + (rect.height - renderedH) / 2;
-        inside = event.clientX >= left && event.clientX <= left + renderedW
-          && event.clientY >= top && event.clientY <= top + renderedH;
-      }
-
-      if (inside) return;
-      // 点在视频两侧的留黑区域，按空白处理
-    }
 
     const controls = $('#vControls');
     if (!controls) return;

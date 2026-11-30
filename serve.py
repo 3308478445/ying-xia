@@ -51,6 +51,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # 安卓工程里有签名密钥，构建脚本里有密钥口令，不能通过静态地址暴露
         if normalized == "/android" or normalized.startswith("/android/"):
             return True
+        # 版本库目录包含历史对象和本机配置，不通过静态地址暴露
+        if normalized == "/.git" or normalized.startswith("/.git/"):
+            return True
         if normalized in ("/build_apk.py", "/serve.py"):
             return True
         return False

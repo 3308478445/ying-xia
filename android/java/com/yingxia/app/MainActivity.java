@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
@@ -176,7 +177,9 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
         webView.setLongClickable(false);
         webView.setOnLongClickListener(v -> true);
-        webView.setWebContentsDebuggingEnabled(true);
+        // 只有 debuggable 构建才开启 WebView 远程调试，正式包关闭
+        boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        webView.setWebContentsDebuggingEnabled(debuggable);
         webView.loadUrl("https://" + APP_HOST + "/index.html");
     }
 
