@@ -1,11 +1,13 @@
 import {
-  listItems, getMedia, saveItem, updateItem, deleteItem, clearAll,
+  listItems, getMedia, saveItem, updateItem, deleteItem, clearAll, resetAllSpaces,
   listGroups, saveGroup, updateGroup, deleteGroup,
   listKwCats, saveKwCat, updateKwCat, deleteKwCat,
-  storageInfo, requestPersist
+  storageInfo, switchSpace,
+  listDeletedItems, softDeleteItem, restoreItem, purgeExpiredTrash,
 } from './db.js';
 import { analyzeImage, analyzeVideo, fmtBytes, fmtDur, thumbFromVideo, thumbFromImageFile } from './media.js';
 import { probeVideoFile } from './mp4.js';
+import { buildZip } from './zip.js';
 import {
   PIN_LENGTH, hasPasscode, createPasscode, verifyPasscode, removePasscode, passcodeCreatedAt,
   attemptState, registerFailure, resetAttempts, autoLockEnabled, setAutoLock,
@@ -81,6 +83,11 @@ const feed = $('#feed');
 const brandSub = $('#brandSub');
 const pinrail = $('#pinrail');
 const pinrailScroll = $('#pinrailScroll');
+const appEl = $('#app');
+const selectTop = $('#selectTop');
+const selectCount = $('#selectCount');
+const selectAllBtn = $('#selectAll');
+const selectActions = $('#selectActions');
 const searchView = $('#searchView');
 const searchInput = $('#searchInput');
 const searchBody = $('#searchBody');
@@ -105,6 +112,9 @@ const kwSuggest = $('#kwSuggest');
 const pendingEl = $('#pending');
 const pendingStrip = $('#pendingStrip');
 const pendingCount = $('#pendingCount');
+const queueBar = $('#queueBar');
+const queueText = $('#queueText');
+const queueCancelBtn = $('#queueCancel');
 const sendBtn = $('#sendBtn');
 const attachBtn = $('#attachBtn');
 const lockScreen = $('#lockScreen');
@@ -116,15 +126,37 @@ const lockPad = $('#lockPad');
 const lockForgot = $('#lockForgot');
 const lockCancel = $('#lockCancel');
 const lockHelp = $('#lockHelp');
+const sideRail = $('#sideRail');
+const filterBar = $('#filterBar');
 
 const GROUP_MAX = 10;
+/* 消息流首屏只渲染最近的这些条，更早的内容点一下再加载（切换聊天室更快） */
+const FEED_PAGE = 40;
+/* 大视频先存后补封面：超过这个体积就不在保存时解码取帧，先落地，之后在后台补 */
+const LAZY_COVER_BYTES = 120 * 1024 * 1024;
+const LAZY_COVER_KEY = 'yingxia.lazyCover';
+const SIDE_TYPE_LABEL = { video: '视频', image: '图片', file: '文件' };
+const SIDE_ICON_KEY = 'yingxia.sideIcons';
+const SIDE_NAME_KEY = 'yingxia.sideNames';
+const SIDE_ROOM_KEY = 'yingxia.sideRooms';
+const ROOM_CURRENT_KEY = 'yingxia.currentRoom';
+const SIDE_DEFAULT_NAME = { all: '全部', video: '视频', image: '图片', file: '文件', pinned: '置顶', cats: '类别' };
+/* 可改名的类型项（侧栏已不再显示类型项，保留结构以备用） */
+const SIDE_RENAMEABLE = [];
+/* 顶部栏只剩聊天室，可自定义图标的位置已经没有了 */
+const SIDE_ICON_META = [];
+/* 启动时抓一份默认图标 SVG，换成自定义图片后仍可恢复 */
+const sideIconDefaults = new Map();
 
 const state = {
+  space: 'normal',
   items: [],
   groups: [],
   kwCats: [],
   thumbUrls: new Map(),
   pending: [],
+  /* 上传队列：点发送后整批进这里逐条存，期间可以继续选文件再发下一批 */
+  uploadQueue: [],
   saving: false,
   query: '',
   searchKw: new Set(),
@@ -138,6 +170,7 @@ const state = {
   suppressViewerClickUntil: 0,
   sheetItemId: null,
   sheetGroupId: null,
+  shareMode: 'copy',
   editGroupId: null,
   editEditor: null,
   confirm: null,
@@ -157,6 +190,24 @@ const state = {
   kwCatAdding: null,
   kwCatEditName: null,
   kwCatDelArm: null,
+  kwCatScroll: null,
+  selectMode: false,
+  selected: new Set(),
+  batchIds: [],
+  trashCount: 0,
+  trashItems: [],
+  sideType: 'all',
+  sidePinned: false,
+  sideCat: null,
+  roomId: null,          // null = 主聊天室
+  roomCounts: {},
+  roomScroll: {},        // 每个聊天室上次停留的滚动位置
+  feedLimit: FEED_PAGE,  // 消息流当前渲染到多少条（懒加载用）
+  feedTotal: 0,          // 当前房间（筛选后）总条数
+  feedRoom: null,        // 上一帧渲染的房间，用于切房间时重置
+  thumbKeep: null,       // 上一个房间的条目 id 集合（缩略图 URL 缓存复用）
+  roomDraftName: '',
+  roomDelArm: null,
 };
 
 let toastTimer = null;
@@ -248,8 +299,34 @@ function kwNormalize(raw) {
   return String(raw || '').trim().replace(/^#+/, '').slice(0, 24);
 }
 
+/* 关键词排序：中文按拼音、英文按字母、数字按大小（qwe2 在 qwe10 前）。
+   Intl.Collator 在个别老 WebView 上不可用，退回 localeCompare。 */
+const KW_COLLATOR = (() => {
+  try {
+    return new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+  } catch (err) {
+    return null;
+  }
+})();
+
+function kwCompare(a, b) {
+  const sa = String(a);
+  const sb = String(b);
+  if (KW_COLLATOR) {
+    const r = KW_COLLATOR.compare(sa, sb);
+    if (r) return r;
+  }
+  return sa.localeCompare(sb);
+}
+
+function kwSorted(list) {
+  return [...list].sort(kwCompare);
+}
+
 function kwCatsSorted() {
-  return [...state.kwCats].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  return [...state.kwCats]
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    .map((cat) => ({ ...cat, keywords: kwSorted(cat.keywords || []) }));
 }
 
 function kwCatMap() {
@@ -370,7 +447,10 @@ function groupItems(group) {
 function renderBrand() {
   const pinned = feedEntries().filter((entry) => entry.pinned).length;
   const extra = pinned ? ` · ${pinned} 条置顶` : '';
-  brandSub.textContent = `仅本机 · ${state.items.length} 项内容${extra}`;
+  const scope = state.space === 'private' ? '私密空间' : '仅本机';
+  const room = currentRoom();
+  const where = room ? `「${room.name}」· ${state.items.length} 项` : `${state.items.length} 项内容`;
+  brandSub.textContent = `${scope} · ${where}${extra}`;
 }
 
 function renderPinRail() {
@@ -387,7 +467,7 @@ function renderPinRail() {
   pinrailScroll.innerHTML = pinned.map((entry) => {
     if (entry.type === 'group') {
       const first = entry.items[0];
-      const thumb = state.thumbUrls.get(first.id);
+      const thumb = thumbUrlFor(first);
       const keywords = entry.group.keywords || [];
       const label = keywords.length ? keywords.slice(0, 2).join(' · ') : '2 段连接';
       return `<button class="pin-chip" data-gjump="${entry.group.id}" aria-label="查看置顶：${escapeHtml(label)}">
@@ -397,7 +477,7 @@ function renderPinRail() {
     }
 
     const item = entry.item;
-    const thumb = state.thumbUrls.get(item.id);
+    const thumb = thumbUrlFor(item);
     const label = (item.keywords && item.keywords.length)
       ? item.keywords.slice(0, 2).join(' · ')
       : (item.type === 'video' ? '视频' : '照片');
@@ -446,6 +526,672 @@ function renderEntry(entry) {
   return entry.type === 'group' ? renderGroup(entry.group, entry.items) : renderMsg(entry.item);
 }
 
+/* ------------------------------------------------------------ 类型筛选 */
+function sideFilterOn() {
+  return state.sideType !== 'all' || state.sidePinned || Boolean(state.sideCat);
+}
+
+function sideCat() {
+  if (!state.sideCat) return null;
+  return state.kwCats.find((cat) => cat.id === state.sideCat) || null;
+}
+
+function entryInSide(entry) {
+  if (state.sidePinned && !entry.pinned) return false;
+
+  if (state.sideType !== 'all') {
+    const items = entry.type === 'group' ? entry.items : [entry.item];
+    if (!items.some((item) => item.type === state.sideType)) return false;
+  }
+
+  const cat = sideCat();
+  if (state.sideCat && cat) {
+    const set = new Set((cat.keywords || []).map((k) => String(k).toLowerCase()));
+    const kws = entry.type === 'group' ? (entry.group.keywords || []) : (entry.item.keywords || []);
+    if (!kws.some((k) => set.has(String(k).toLowerCase()))) return false;
+  }
+
+  return true;
+}
+
+function sideCounts() {
+  const counts = { all: state.items.length, video: 0, image: 0, file: 0 };
+  for (const item of state.items) {
+    if (item.type === 'video') counts.video += 1;
+    else if (item.type === 'image') counts.image += 1;
+    else if (item.type === 'file') counts.file += 1;
+  }
+  return counts;
+}
+
+function renderSideRail() {
+  if (!sideRail) return;
+
+  // 顶部栏只剩聊天室时，跳过筛选按钮那一套计算（省一次 feedEntries）
+  if (sideRail.querySelector('[data-side]')) {
+    const counts = sideCounts();
+    const pinnedCount = feedEntries().filter((entry) => entry.pinned).length;
+    const cat = sideCat();
+
+    sideRail.querySelectorAll('[data-side]').forEach((btn) => {
+      const kind = btn.dataset.side;
+      const countEl = btn.querySelector('.si-count');
+      let on = false;
+
+      if (kind === 'pinned') on = state.sidePinned;
+      else if (kind === 'cats') on = Boolean(cat);
+      else if (kind === 'all') on = state.sideType === 'all' && !state.sidePinned && !cat;
+      else on = state.sideType === kind;
+
+      btn.classList.toggle('on', on);
+      if (!countEl) return;
+
+      if (kind === 'pinned') countEl.textContent = pinnedCount ? String(pinnedCount) : '';
+      else if (kind === 'cats') countEl.textContent = state.kwCats.length ? String(state.kwCats.length) : '';
+      else if (kind === 'all') countEl.textContent = String(counts.all);
+      else countEl.textContent = String(counts[kind] || 0);
+    });
+  }
+
+  renderRoomList();
+}
+
+function renderFilterBar() {
+  if (!filterBar) return;
+  const chips = [];
+  if (state.sideType !== 'all') chips.push({ key: 'type', label: sideName(state.sideType) });
+  if (state.sidePinned) chips.push({ key: 'pinned', label: '置顶' });
+  const cat = sideCat();
+  if (cat) chips.push({ key: 'cat', label: `类别 · ${cat.name}` });
+
+  filterBar.hidden = chips.length === 0;
+  filterBar.innerHTML = chips
+    .map((chip) => `<button type="button" class="filter-chip" data-fclear="${chip.key}">${escapeHtml(chip.label)}${icon('close', 8)}</button>`)
+    .join('');
+}
+
+function sideEmptyHTML() {
+  const label = state.sidePinned ? '置顶' : (state.sideType !== 'all' ? sideName(state.sideType) : '');
+  const roomName = currentRoomName();
+  return `<div class="side-empty">
+    <div class="se-icon">${icon('grid', 20)}</div>
+    <div>${label ? `还没有${label}内容` : (roomName ? `「${escapeHtml(roomName)}」还没有内容` : '当前筛选下没有内容')}</div>
+    <button type="button" data-sideclearall>${label ? '清除筛选' : '显示全部'}</button>
+  </div>`;
+}
+
+function applySideFilter() {
+  renderSideRail();
+  renderFilterBar();
+  renderFeed();
+  feed.scrollTop = 0;
+}
+
+function resetSideFilters() {
+  state.sideType = 'all';
+  state.sidePinned = false;
+  state.sideCat = null;
+}
+
+function sideCatItemCount(cat) {
+  const set = new Set((cat.keywords || []).map((k) => String(k).toLowerCase()));
+  return state.items.filter((item) => (item.keywords || []).some((k) => set.has(String(k).toLowerCase()))).length;
+}
+
+/* ---------- 类型栏图标：默认 SVG，可换成自己的图片 ---------- */
+
+function captureSideIconDefaults() {
+  document.querySelectorAll('.si-ic[data-ic]').forEach((el) => {
+    if (!sideIconDefaults.has(el.dataset.ic)) sideIconDefaults.set(el.dataset.ic, el.innerHTML);
+  });
+}
+
+function loadSideIcons() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SIDE_ICON_KEY) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSideIcons(map) {
+  try {
+    localStorage.setItem(SIDE_ICON_KEY, JSON.stringify(map));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applySideIcons() {
+  const map = loadSideIcons();
+  document.querySelectorAll('.si-ic[data-ic]').forEach((el) => {
+    const key = el.dataset.ic;
+    const def = sideIconDefaults.get(key);
+    const src = typeof map[key] === 'string' ? map[key] : '';
+    if (src) el.innerHTML = `<img src="${src}" alt="">`;
+    else if (def != null) el.innerHTML = def;
+    el.classList.toggle('has-img', Boolean(src));
+  });
+}
+
+/* ---------- 聊天室：彼此独立的内容空间 ---------- */
+
+function roomStoreKey() {
+  return state.space === 'private' ? `${SIDE_ROOM_KEY}.private` : SIDE_ROOM_KEY;
+}
+
+function loadSideRooms() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(roomStoreKey()) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((r) => r && typeof r.id === 'string' && typeof r.name === 'string')
+      .map((r) => ({ id: r.id, name: String(r.name).slice(0, 5), createdAt: Number(r.createdAt) || 0 }))
+      .sort((a, b) => a.createdAt - b.createdAt);
+  } catch {
+    return [];
+  }
+}
+
+function saveSideRooms(rooms) {
+  try {
+    localStorage.setItem(roomStoreKey(), JSON.stringify(rooms));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* 记住离开时所在的聊天室：下次打开（或切回该空间）直接回到同一个房间 */
+function currentRoomKey() {
+  return state.space === 'private' ? `${ROOM_CURRENT_KEY}.private` : ROOM_CURRENT_KEY;
+}
+
+function persistCurrentRoom() {
+  try {
+    if (state.roomId) localStorage.setItem(currentRoomKey(), state.roomId);
+    else localStorage.removeItem(currentRoomKey());
+  } catch (err) { /* 存不下就算了，最多回到主聊天室 */ }
+}
+
+function restoreCurrentRoom() {
+  let saved = '';
+  try {
+    saved = localStorage.getItem(currentRoomKey()) || '';
+  } catch (err) {
+    return;
+  }
+  if (!saved) return;
+  // 房间可能已被删除，只有还存在才恢复
+  if (loadSideRooms().some((room) => room.id === saved)) state.roomId = saved;
+}
+
+function currentRoom() {
+  if (!state.roomId) return null;
+  return loadSideRooms().find((room) => room.id === state.roomId) || null;
+}
+
+function currentRoomName() {
+  const room = currentRoom();
+  return room ? room.name : '';
+}
+
+/* 可以把内容分享过去的其它聊天室（排除当前所在） */
+function shareTargets() {
+  const list = [{ id: null, name: '主聊天室' }];
+  for (const room of loadSideRooms()) list.push({ id: room.id, name: room.name });
+  const here = state.roomId || null;
+  return list.filter((target) => (target.id || null) !== here);
+}
+
+function roomNameById(id) {
+  if (!id) return '主聊天室';
+  const room = loadSideRooms().find((r) => r.id === id);
+  return room ? room.name : '聊天室';
+}
+
+/* 复制前查重：目标聊天室里是否已经有「同文件名 + 同大小」的条目。
+   同一条大视频反复复制很容易悄悄多占几百 MB，这里拦一下让用户自己决定。 */
+async function findDuplicatesInRoom(items, targetRoomId) {
+  const wanted = items.filter(Boolean);
+  if (!wanted.length) return [];
+  let all = [];
+  try {
+    all = await listItems();
+  } catch (err) {
+    return []; // 查重失败不该挡住正常复制
+  }
+  const hits = [];
+  for (const item of wanted) {
+    const same = all.find((it) => !it.deletedAt
+      && (it.roomId || null) === (targetRoomId || null)
+      && it.name === item.name
+      && Math.abs((it.size || 0) - (item.size || 0)) < 1);
+    if (same) hits.push({ item, same });
+  }
+  return hits;
+}
+
+function shortName(name) {
+  const s = String(name || '');
+  return s.length > 22 ? `${s.slice(0, 20)}…` : s;
+}
+
+/* 已有同样的内容时先问一句，而不是默默再存一份 */
+function showDupConfirm({ entries, targetRoomId, run }) {
+  const room = roomNameById(targetRoomId);
+  const bytes = entries.reduce((sum, e) => sum + (e.item.size || 0), 0);
+  const one = entries.length === 1;
+  const head = one ? '那边已经有一份了' : `那边已经有 ${entries.length} 条了`;
+  const body = one
+    ? `「${escapeHtml(shortName(entries[0].item.name))}」在「${escapeHtml(room)}」里已经有一条同名同大小的内容（${fmtBytes(bytes)}）。再复制一份会多占 ${fmtBytes(bytes)} 硬盘空间。`
+    : `这一组里有 ${entries.length} 条内容在「${escapeHtml(room)}」里已经存在（合计约 ${fmtBytes(bytes)}）。再复制会让这部分变成两份，多占 ${fmtBytes(bytes)}。`;
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>${head}</h3>
+      <p>${body}</p>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-close>不用了</button>
+      <button class="btn primary" data-confirm>仍然复制</button>
+    </div>
+  `);
+  state.confirm = async () => {
+    hideSheet();
+    await run();
+  };
+}
+
+/* 复制一条影像到另一个聊天室：内容各存一份，互不影响 */
+async function copyItemToRoom(itemId, targetRoomId, opts = {}) {
+  const item = state.items.find((i) => i.id === itemId);
+  if (!item) return;
+
+  if (!opts.force) {
+    const dups = await findDuplicatesInRoom([item], targetRoomId);
+    if (dups.length) {
+      showDupConfirm({
+        entries: dups,
+        targetRoomId,
+        run: () => copyItemToRoom(itemId, targetRoomId, { force: true }),
+      });
+      return;
+    }
+  }
+
+  hideSheet();
+  toast('正在复制…', 60000);
+
+  try {
+    const blob = await getMedia(itemId);
+    if (!blob) throw new Error('原文件读不出来');
+
+    const copy = {
+      ...item,
+      id: uid(),
+      pinned: false,
+      pinnedAt: null,
+      createdAt: Date.now(),
+      roomId: targetRoomId || null,
+    };
+    await saveItem(copy, blob);
+
+    hideToast();
+    toast(`已分享到「${roomNameById(targetRoomId)}」`, 2200);
+    haptic();
+    await refresh();
+  } catch (err) {
+    hideToast();
+    const quota = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));
+    toast(quota ? '本地空间不足，复制不下这一条' : `分享失败：${err.message || '未知错误'}`, 2600);
+  }
+}
+
+/* 复制整组（含连接关系）到另一个聊天室 */
+async function copyGroupToRoom(groupId, targetRoomId, opts = {}) {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return;
+
+  if (!opts.force) {
+    const members = group.itemIds.map((id) => state.items.find((i) => i.id === id)).filter(Boolean);
+    const dups = await findDuplicatesInRoom(members, targetRoomId);
+    if (dups.length) {
+      showDupConfirm({
+        entries: dups,
+        targetRoomId,
+        run: () => copyGroupToRoom(groupId, targetRoomId, { force: true }),
+      });
+      return;
+    }
+  }
+
+  hideSheet();
+  toast('正在复制整组…', 120000);
+
+  try {
+    const newIds = [];
+    for (const id of group.itemIds) {
+      const item = state.items.find((i) => i.id === id);
+      const blob = await getMedia(id);
+      if (!item || !blob) throw new Error('有内容读不出来');
+      const copy = {
+        ...item,
+        id: uid(),
+        pinned: false,
+        pinnedAt: null,
+        createdAt: Date.now(),
+        roomId: targetRoomId || null,
+      };
+      await saveItem(copy, blob);
+      newIds.push(copy.id);
+    }
+
+    await saveGroup({
+      ...group,
+      id: uid(),
+      itemIds: newIds,
+      pinned: false,
+      pinnedAt: null,
+      createdAt: Date.now(),
+      roomId: targetRoomId || null,
+    });
+
+    hideToast();
+    toast(`已把整组分享到「${roomNameById(targetRoomId)}」`, 2200);
+    haptic();
+    await refresh();
+  } catch (err) {
+    hideToast();
+    const quota = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));
+    toast(quota ? '本地空间不足，这一组复制不下' : `分享失败：${err.message || '未知错误'}`, 2600);
+  }
+}
+
+function showShareSheet({ title, kind, count }) {
+  const targets = shareTargets();
+  if (!targets.length) {
+    toast('还没有别的聊天室，先在左边新建一个', 2200);
+    return;
+  }
+
+  const move = state.shareMode === 'move';
+  const what = kind === 'group' ? `这 ${count} 个连接的影像（含连接关系）` : `「${escapeHtml(title)}」`;
+  const tip = move
+    ? `会把${what}整个挪到目标聊天室，当前这个聊天室不再保留。文件只存一份，不占额外空间。`
+    : `会把${what}复制一份放进目标聊天室；两边各自独立，删掉一边不影响另一边。`;
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>分享到聊天室</h3>
+      <p>${tip}</p>
+    </div>
+    <div class="share-mode">
+      <button type="button" class="${move ? '' : 'on'}" data-sharemode="copy">复制一份<span class="sm-sub">两边都留下</span></button>
+      <button type="button" class="${move ? 'on' : ''}" data-sharemode="move">移动过去<span class="sm-sub">这边不再保留</span></button>
+    </div>
+    <div class="sheet-list">
+      ${targets.map((target) => `<button class="sheet-row" data-shareto="${target.id || 'home'}" data-sharekind="${kind}">${icon(move ? 'forward3' : 'tag', 18)}${escapeHtml(target.name)}<span class="sub">${state.roomCounts[target.id || 'home'] || 0} 项</span></button>`).join('')}
+    </div>
+    <div class="sheet-actions"><button class="btn ghost" data-close>取消</button></div>
+  `);
+}
+
+function openSharePicker(itemId) {
+  const item = state.items.find((i) => i.id === itemId);
+  if (!item) return;
+  state.sheetItemId = itemId;
+  state.sheetGroupId = null;
+  state.shareMode = 'copy';
+  const title = (item.keywords && item.keywords[0]) || (item.type === 'video' ? '这段视频' : item.type === 'file' ? '这个文件' : '这张照片');
+  showShareSheet({ title, kind: 'item' });
+}
+
+function openGroupSharePicker(groupId) {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return;
+  state.sheetGroupId = groupId;
+  state.sheetItemId = null;
+  state.shareMode = 'copy';
+  showShareSheet({ title: group.keywords?.[0] || '连接的影像', kind: 'group', count: group.itemIds.length });
+}
+
+/* 把一条影像挪到另一个聊天室：原文件不复制，只改归属；
+   若它在连接分组里，先从组里摘掉，组内不足两个就整组拆掉（与删除时一致） */
+async function moveItemToRoom(itemId, targetRoomId) {
+  const item = state.items.find((i) => i.id === itemId);
+  if (!item || (item.roomId || null) === (targetRoomId || null)) return;
+  hideSheet();
+  toast('正在移动…', 60000);
+
+  try {
+    for (const group of [...state.groups]) {
+      if (!group.itemIds.includes(itemId)) continue;
+      const remain = group.itemIds.filter((id) => id !== itemId);
+      if (remain.length < 2) await deleteGroup(group.id);
+      else await updateGroup(group.id, { itemIds: remain });
+    }
+
+    await updateItem(itemId, { roomId: targetRoomId || null });
+
+    hideToast();
+    toast(`已移动到「${roomNameById(targetRoomId)}」`, 2200);
+    haptic();
+    await refresh();
+  } catch (err) {
+    hideToast();
+    toast(`移动失败：${err.message || '未知错误'}`, 2600);
+  }
+}
+
+/* 把整组挪到另一个聊天室：组结构、连接关系一起搬走 */
+async function moveGroupToRoom(groupId, targetRoomId) {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group || (group.roomId || null) === (targetRoomId || null)) return;
+  hideSheet();
+  toast('正在移动整组…', 60000);
+
+  try {
+    for (const id of group.itemIds) {
+      await updateItem(id, { roomId: targetRoomId || null });
+    }
+    await updateGroup(groupId, { roomId: targetRoomId || null });
+
+    hideToast();
+    toast(`已把整组移动到「${roomNameById(targetRoomId)}」`, 2200);
+    haptic();
+    await refresh();
+  } catch (err) {
+    hideToast();
+    toast(`移动失败：${err.message || '未知错误'}`, 2600);
+  }
+}
+
+function renderRoomList() {
+  const box = $('#sideRooms');
+  if (box) {
+    box.innerHTML = loadSideRooms().map((room) => {
+      const on = state.roomId === room.id;
+      const count = state.roomCounts[room.id] || 0;
+      return `<button type="button" class="side-item side-room${on ? ' on' : ''}" data-room="${room.id}" aria-label="进入聊天室 ${escapeHtml(room.name)}">
+        <span class="si-ic">${icon('tag', 17)}</span>
+        <span class="si-label">${escapeHtml(room.name)}</span>
+        <em class="si-count">${count}</em>
+      </button>`;
+    }).join('');
+  }
+
+  const home = sideRail ? sideRail.querySelector('[data-room="home"]') : null;
+  if (home) {
+    home.classList.toggle('on', !state.roomId);
+    const num = home.querySelector('.si-count');
+    if (num) num.textContent = String(state.roomCounts.home || 0);
+  }
+}
+
+function openRoomSheet() {
+  const rooms = loadSideRooms();
+
+  const rows = rooms.map((room) => {
+    const count = state.roomCounts[room.id] || 0;
+    const armed = state.roomDelArm === room.id;
+    return `<div class="icon-row">
+      <span class="ir-prev">${icon('tag', 17)}</span>
+      <input class="ir-name-input" data-roomname="${room.id}" value="${escapeHtml(room.name)}" maxlength="5" autocomplete="off" spellcheck="false" aria-label="聊天室名称">
+      <span class="ir-sub">${count} 项</span>
+      <button type="button" class="ir-btn ${armed ? 'danger' : 'ghost'}" data-roomdel="${room.id}">${armed ? '确认删' : '删除'}</button>
+    </div>`;
+  }).join('');
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>聊天室</h3>
+      <p>每个聊天室内容完全独立：在一个聊天室里发的内容，别的聊天室看不到。删除聊天室只删入口，里面的内容会回到「主聊天室」，不会丢。</p>
+    </div>
+    ${rooms.length ? `<div class="group-title">已有聊天室</div><div class="icon-rows">${rows}</div>` : ''}
+    <div class="group-title">新建聊天室</div>
+    <div class="room-form">
+      <input class="ir-name-input room-name" id="roomNewName" value="${escapeHtml(state.roomDraftName || '')}" maxlength="5" placeholder="名字，如：家庭" autocomplete="off" spellcheck="false" aria-label="新聊天室名称">
+      <button class="btn primary" id="roomCreate">创建</button>
+    </div>
+    <div class="sheet-actions"><button class="btn ghost" data-close>关闭</button></div>
+  `);
+}
+
+function loadSideNames() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SIDE_NAME_KEY) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSideNames(map) {
+  try {
+    localStorage.setItem(SIDE_NAME_KEY, JSON.stringify(map));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* 取某一项的显示名：自定义优先，空则回落默认 */
+function sideName(key) {
+  const custom = loadSideNames()[key];
+  const name = typeof custom === 'string' ? custom.trim() : '';
+  return name || SIDE_DEFAULT_NAME[key] || '';
+}
+
+function applySideNames() {
+  document.querySelectorAll('.side-item[data-side]').forEach((btn) => {
+    const label = btn.querySelector('.si-label');
+    if (label) label.textContent = sideName(btn.dataset.side);
+  });
+}
+
+function customSideIconCount() {
+  const map = loadSideIcons();
+  return SIDE_ICON_META.filter((m) => typeof map[m.key] === 'string' && map[m.key]).length;
+}
+
+function sideIconPreviewHtml(key) {
+  const src = loadSideIcons()[key];
+  if (typeof src === 'string' && src) return `<img src="${src}" alt="">`;
+  return sideIconDefaults.get(key) || '';
+}
+
+function openSideIconSheet() {
+  const map = loadSideIcons();
+  const rows = SIDE_ICON_META.map((m) => {
+    const custom = typeof map[m.key] === 'string' && map[m.key];
+    const renameable = SIDE_RENAMEABLE.includes(m.key);
+    const nameCell = renameable
+      ? `<input class="ir-name-input" data-iconname="${m.key}" value="${escapeHtml(sideName(m.key))}" maxlength="5" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(m.label)}名称">`
+      : `<span class="ir-name muted">${escapeHtml(m.label)}</span>`;
+    return `<div class="icon-row">
+      <span class="ir-prev">${sideIconPreviewHtml(m.key)}</span>
+      ${nameCell}
+      <button type="button" class="ir-btn" data-iconpick="${m.key}">${custom ? '换一张' : '选图片'}</button>
+      ${custom ? `<button type="button" class="ir-btn ghost" data-iconreset="${m.key}">默认</button>` : ''}
+    </div>`;
+  }).join('');
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>类型栏</h3>
+      <p>名字直接点着改（最多 5 个字，清空就是默认）；也可以给每一项换一张自己的图片。</p>
+    </div>
+    <div class="icon-rows">${rows}</div>
+    <div class="sheet-actions"><button class="btn ghost" id="sideIconResetAll">图标全部恢复默认</button></div>
+    <div class="sheet-actions"><button class="btn ghost" id="sideNameResetAll">名字全部恢复默认</button></div>
+    <div class="sheet-actions"><button class="btn ghost" data-close>关闭</button></div>
+  `);
+}
+
+async function iconFileToDataUrl(file) {
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('图片无法读取'));
+    el.src = dataUrl;
+  });
+
+  const size = 72;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  // 按比例缩进 72×72 画布（contain），保留透明背景
+  const scale = Math.min(size / (img.width || 1), size / (img.height || 1));
+  const w = Math.max(1, Math.round((img.width || 1) * scale));
+  const h = Math.max(1, Math.round((img.height || 1) * scale));
+  ctx.drawImage(img, Math.round((size - w) / 2), Math.round((size - h) / 2), w, h);
+  return canvas.toDataURL('image/png');
+}
+
+function pickSideIcon(key) {
+  // 必须在点击事件的同步路径里触发，安卓 WebView 才允许打开选图器
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.style.cssText = 'position:fixed;left:-999px;top:0;width:1px;height:1px;opacity:0;';
+  document.body.appendChild(input);
+
+  input.addEventListener('change', async () => {
+    const file = input.files && input.files[0];
+    input.remove();
+    if (!file) return;
+
+    try {
+      const dataUrl = await iconFileToDataUrl(file);
+      const map = loadSideIcons();
+      map[key] = dataUrl;
+      if (!saveSideIcons(map)) {
+        toast('这张图太大，存不下，换一张小一点的', 2000);
+        return;
+      }
+      applySideIcons();
+      openSideIconSheet();
+      toast('图标已更新', 1500);
+      haptic();
+    } catch {
+      toast('这张图读不了，换一张试试', 1900);
+    }
+  });
+
+  input.click();
+}
+
 function renderGroup(group, items) {
   if (!items || items.length < 2) return '';
 
@@ -463,7 +1209,7 @@ function renderGroup(group, items) {
     : `<button class="kw-add" data-gedit="${group.id}">${icon('plus', 10)}添加关键词</button>`;
 
   const cell = (item) => {
-    const thumb = state.thumbUrls.get(item.id);
+    const thumb = thumbUrlFor(item);
     const video = item.type === 'video';
     return `<button class="media group-cell" data-open="${item.id}" aria-label="查看${typeNoun(item.type)}">
       ${thumb
@@ -475,6 +1221,7 @@ function renderGroup(group, items) {
 
   const createdAt = Number(group.createdAt) || Math.max(...items.map((item) => item.createdAt || 0));
   return `<article class="msg group" data-group="${group.id}">
+    <span class="pick-dot" aria-hidden="true">${icon('check', 11)}</span>
     <div class="msg-time">${fmtTime(createdAt)}</div>
     <div class="bubble group-bubble">
       <div class="group-media ${layout}${many ? ' many' : ''}">
@@ -507,7 +1254,7 @@ function typePhrase(type) {
 }
 
 function renderMsg(item) {
-  const thumb = state.thumbUrls.get(item.id);
+  const thumb = thumbUrlFor(item);
   const keywords = item.keywords || [];
   const isVideo = item.type === 'video';
   const isFile = item.type === 'file';
@@ -520,6 +1267,7 @@ function renderMsg(item) {
     : `<button class="kw-add" data-edit="${item.id}">${icon('plus', 10)}添加关键词</button>`;
 
   return `<article class="msg${justIn}" data-id="${item.id}">
+    <span class="pick-dot" aria-hidden="true">${icon('check', 11)}</span>
     <div class="msg-time">${fmtTime(item.createdAt)}</div>
     <div class="bubble${thumb ? ' has-media' : ''}">
       <button class="media${isFile ? ' file-media' : ''}" data-open="${item.id}" aria-label="查看${noun}${keywords.length ? `：${escapeHtml(keywords.join('、'))}` : ''}">
@@ -572,19 +1320,94 @@ function emptyHTML() {
   </div>`;
 }
 
+function roomEmptyHTML() {
+  const room = currentRoom();
+  const name = room ? room.name : '';
+  return `<div class="empty">
+    <svg class="empty-art" viewBox="0 0 220 168" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <g transform="rotate(-6 74 80)">
+        <rect x="22" y="30" width="104" height="96" rx="14" fill="#FCF9F1" stroke="#E5DCCB" stroke-width="1.2"/>
+        <path d="M22 96l26-27 19 18 14-12 19 24" stroke="#BFD3C6" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="52" cy="57" r="8" fill="#DCA96A" opacity=".9"/>
+      </g>
+      <g>
+        <rect x="82" y="20" width="118" height="108" rx="18" fill="#26503F"/>
+        <rect x="82.5" y="20.5" width="117" height="107" rx="17.5" stroke="#173A2D" opacity=".55"/>
+        <path d="M108 56h66M108 74h48M108 92h58" stroke="#F4EEDF" stroke-width="4" stroke-linecap="round" opacity=".32"/>
+        <circle cx="174" cy="34" r="4.5" fill="#E3B87A" opacity=".9"/>
+      </g>
+    </svg>
+    <h2>「${escapeHtml(name)}」还是空的</h2>
+    <p>在这里发的内容只有这个聊天室能看到<br>其它聊天室互不相通</p>
+    <button class="ghost-btn" data-empty-add>${icon('plus', 13)}发点东西到这里</button>
+  </div>`;
+}
+
+/* 缩略图 URL 按需创建：只给真正渲染出来的卡片建，大库切房间时省一大截时间 */function thumbUrlFor(item) {
+  if (!item || !item.thumb) return '';
+  let url = state.thumbUrls.get(item.id);
+  if (!url) {
+    url = URL.createObjectURL(item.thumb);
+    state.thumbUrls.set(item.id, url);
+  }
+  return url;
+}
+
+/* 换过封面后必须把缓存里的旧 URL 摘掉，否则列表还会用那张旧的图渲染。
+   这里只摘不 revoke：等重新渲染完再把旧 URL 回收，避免中间闪一下空白 */
+function dropThumbUrl(itemId) {
+  const url = state.thumbUrls.get(itemId);
+  if (url) state.thumbUrls.delete(itemId);
+  return url || null;
+}
+
+/* 「大视频先存后补封面」开关：开着时，超过 120MB 的视频不在保存时解码取帧，
+   先把内容落地（只要几十毫秒），封面稍后在后台补 */
+function lazyCoverOn() {
+  return localStorage.getItem(LAZY_COVER_KEY) !== '0';
+}
+
+function setLazyCover(on) {
+  localStorage.setItem(LAZY_COVER_KEY, on ? '1' : '0');
+}
+
+function lazyCoverPending() {
+  return state.items.filter((item) => item.type === 'video' && !item.thumb && item.coverPending).length;
+}
+
+/* 阈值默认 120MB；测试或调优时可以改 localStorage 里的 yingxia.lazyCoverBytes */
+function lazyCoverLimit() {
+  const raw = Number(localStorage.getItem('yingxia.lazyCoverBytes'));
+  return Number.isFinite(raw) && raw > 0 ? raw : LAZY_COVER_BYTES;
+}
+
 function renderFeed() {
   if (!state.items.length) {
-    feed.innerHTML = emptyHTML();
+    feed.innerHTML = state.roomId ? roomEmptyHTML() : emptyHTML();
     return;
   }
 
-  const entries = feedEntries();
+  const filtering = sideFilterOn();
+  const allEntries = feedEntries();
+  const entries = filtering ? allEntries.filter(entryInSide) : allEntries;
+
+  if (filtering && !entries.length) {
+    feed.innerHTML = sideEmptyHTML();
+    return;
+  }
+
   const pinned = entries
     .filter((entry) => entry.pinned)
     .sort((a, b) => (b.pinnedAt || 0) - (a.pinnedAt || 0));
-  const rest = entries
+  const restAll = entries
     .filter((entry) => !entry.pinned)
     .sort((a, b) => b.createdAt - a.createdAt);
+
+  // 懒渲染：只画最近的 N 条，更早的收在「加载更早的内容」后面
+  const limit = Math.max(FEED_PAGE, Number(state.feedLimit) || FEED_PAGE);
+  const rest = restAll.slice(0, limit);
+  const earlier = restAll.length - rest.length;
+  state.feedTotal = restAll.length;
 
   let html = '';
 
@@ -594,7 +1417,7 @@ function renderFeed() {
   }
 
   if (rest.length) {
-    if (pinned.length) html += `<div class="sec-label">其他影像 · ${rest.length}</div>`;
+    if (pinned.length) html += `<div class="sec-label">其他影像 · ${restAll.length}</div>`;
     let lastDay = null;
     for (const entry of rest) {
       const key = dayKey(entry.createdAt);
@@ -606,42 +1429,98 @@ function renderFeed() {
     }
   }
 
+  // 消息流是「新的在上、旧的在下」，更早的内容接在末尾
+  if (earlier > 0) {
+    html += `<button type="button" class="feed-more" data-feedmore>${icon('arrowUp', 11)}还有 ${earlier} 条更早的内容</button>`;
+  }
+
   html += `<div class="feed-foot">${icon('lock', 10)}只属于你 · 全部保存在本机</div>`;
   feed.innerHTML = html;
 }
 
-async function refresh() {
+async function refresh(opts = {}) {
   const feedTop = feed.scrollTop;
-  const [items, groups, kwCats] = await Promise.all([listItems(), listGroups(), listKwCats()]);
+  const [items, groups, kwCats, deleted] = await Promise.all([
+    listItems(), listGroups(), listKwCats(), listDeletedItems(),
+  ]);
 
-  for (const url of state.thumbUrls.values()) URL.revokeObjectURL(url);
-  state.thumbUrls.clear();
+  state.trashCount = deleted.length;
+  state.allItemCount = items.length;
+  state.allItemSize = items.reduce((sum, item) => sum + (item.size || 0), 0);
 
-  state.items = items.sort((a, b) => b.createdAt - a.createdAt);
+  // 聊天室各自独立：只装载当前房间的内容，其它房间的影像不进入内存
+  const rooms = loadSideRooms();
+  if (state.roomId && !rooms.some((room) => room.id === state.roomId)) state.roomId = null;
+  persistCurrentRoom();
+
+  state.roomCounts = { home: 0 };
+  for (const room of rooms) state.roomCounts[room.id] = 0;
+  for (const item of items) {
+    const key = item.roomId && state.roomCounts[item.roomId] != null ? item.roomId : 'home';
+    state.roomCounts[key] = (state.roomCounts[key] || 0) + 1;
+  }
+
+  const roomId = state.roomId || null;
+  state.items = items
+    .filter((item) => (item.roomId || null) === roomId)
+    .sort((a, b) => b.createdAt - a.createdAt);
 
   const itemIds = new Set(state.items.map((item) => item.id));
   state.groups = groups
     .filter((group) => group
+      && (group.roomId || null) === roomId
       && Array.isArray(group.itemIds)
       && group.itemIds.length >= 2
       && group.itemIds.length <= GROUP_MAX
       && group.itemIds.every((id) => itemIds.has(id)))
     .sort((a, b) => b.createdAt - a.createdAt);
+  // 关键词类别跟聊天室走：只装载当前聊天室的类别（旧数据没有 roomId 视为主聊天室）
   state.kwCats = kwCats
     .filter((cat) => cat && cat.id && cat.name && Array.isArray(cat.keywords))
-    .map((cat) => ({ ...cat, keywords: [...new Set(cat.keywords.map((k) => String(k).trim()).filter(Boolean))] }))
+    .filter((cat) => (cat.roomId || null) === (state.roomId || null))
+    .map((cat) => ({ ...cat, keywords: kwSorted([...new Set(cat.keywords.map((k) => String(k).trim()).filter(Boolean))]) }))
     .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-  for (const item of state.items) {
-    if (item.thumb) state.thumbUrls.set(item.id, URL.createObjectURL(item.thumb));
+  if (state.sideCat && !state.kwCats.some((cat) => cat.id === state.sideCat)) state.sideCat = null;
+
+  // 缩略图 URL 缓存复用：只回收「当前房间和上一个房间都用不到」的，
+  // 这样在两个聊天室之间来回切不用重新 createObjectURL（每次约 0.12ms/条）
+  const roomItemIds = new Set(state.items.map((item) => item.id));
+  const keepIds = state.thumbKeep || new Set();
+  for (const [id, url] of [...state.thumbUrls]) {
+    if (roomItemIds.has(id) || keepIds.has(id)) continue;
+    URL.revokeObjectURL(url);
+    state.thumbUrls.delete(id);
+  }
+  state.thumbKeep = roomItemIds;
+
+  // 换了聊天室：懒加载的条数回到首屏那一屏
+  const roomKey = state.roomId || null;
+  if (state.feedRoom !== roomKey) {
+    state.feedLimit = FEED_PAGE;
+    state.feedRoom = roomKey;
   }
 
   renderBrand();
   renderPinRail();
+  renderSideRail();
+  renderFilterBar();
   renderFeed();
   renderSuggest();
   if (!searchView.hidden) renderSearch();
+  if (state.selectMode) paintSelection();
   updateSendBtn();
-  restoreFeedScroll(feedTop);
+
+  if (opts.scroll === 'bottom') {
+    // 新建/删除房间后直接停在该房间最新一条
+    seekFeedScroll(() => feed.scrollHeight);
+  } else if (typeof opts.scroll === 'number') {
+    // 切回某个聊天室：回到上次离开时的位置（位置深的话先把内容补够）
+    const target = opts.scroll;
+    ensureFeedDepth(target);
+    seekFeedScroll(() => target);
+  } else {
+    restoreFeedScroll(feedTop);
+  }
 
   if (state.lastAddedId) {
     clearTimeout(lastAddedTimer);
@@ -656,8 +1535,31 @@ let scrollRestoreToken = 0;
 
 /* 刷新会重建图片 URL，图片短暂未加载时高度会塌缩，
    浏览器会重新计算滚动位置。这里在渲染后把位置恢复回去。 */
+/* 懒渲染下内容可能不够长：要回到某个较深的位置时，先把条数补够 */
+function ensureFeedDepth(top) {
+  if (!state.feedTotal || state.feedTotal <= state.feedLimit) return;
+  if (!Number.isFinite(top) || top <= 0) return;
+
+  // 估算按条高算不准时再补一轮，最多三轮（回到很深的旧位置时才会走到）
+  for (let round = 0; round < 3; round += 1) {
+    if (top <= feed.scrollHeight - feed.clientHeight - 24) return;
+    if (state.feedLimit >= state.feedTotal) return;
+
+    const rendered = Math.max(1, Math.min(state.feedLimit, state.feedTotal));
+    const perItem = feed.scrollHeight / rendered;
+    const need = Math.min(state.feedTotal, Math.ceil(((top + feed.clientHeight) / Math.max(1, perItem)) * 1.12) + 10);
+    if (need <= state.feedLimit) return;
+    state.feedLimit = need;
+    renderFeed();
+  }
+}
+
 function restoreFeedScroll(top) {
   if (top == null || top < 0) return;
+
+  // 懒渲染下内容可能不够长，先把条数补到能容下这个位置
+  ensureFeedDepth(top);
+
   const token = ++scrollRestoreToken;
   const previousBehavior = feed.style.scrollBehavior;
 
@@ -672,6 +1574,24 @@ function restoreFeedScroll(top) {
   apply();
   requestAnimationFrame(apply);
   setTimeout(apply, 180);
+}
+
+/* 切房间时定位：getTop 每次重新求值，避免内容高度变化后停错位置 */
+function seekFeedScroll(getTop) {
+  const token = ++scrollRestoreToken;
+  const previousBehavior = feed.style.scrollBehavior;
+
+  const apply = () => {
+    if (token !== scrollRestoreToken) return;
+    feed.style.scrollBehavior = 'auto';
+    feed.scrollTop = getTop();
+    feed.style.scrollBehavior = previousBehavior;
+  };
+
+  apply();
+  requestAnimationFrame(apply);
+  setTimeout(apply, 180);
+  setTimeout(apply, 420);
 }
 
 function scrollToItem(id) {
@@ -961,121 +1881,421 @@ function clearPending() {
 
 function updateSendBtn() {
   if (state.saving) {
-    sendBtn.disabled = true;
     sendBtn.classList.add('busy');
     sendBtn.innerHTML = '<span class="spinner"></span>';
   } else {
     sendBtn.classList.remove('busy');
-    sendBtn.disabled = state.pending.length === 0;
     sendBtn.innerHTML = icon('arrowUp', 19);
   }
-  attachBtn.disabled = state.saving;
+  // 队列在跑的时候仍然可以继续选文件、继续发送（新的一批排到队尾）
+  sendBtn.disabled = state.pending.length === 0;
+  attachBtn.disabled = false;
 }
 
-async function send() {
-  if (state.saving || !state.pending.length) return;
+/* 队列状态条：正在存第几个、还剩多少 */
+function renderQueue() {
+  const total = state.uploadQueue.length;
+  if (!total) {
+    queueBar.hidden = true;
+    queueText.textContent = '';
+    return;
+  }
+
+  const running = state.uploadQueue.filter((task) => task.running).length;
+  const waiting = total - running;
+
+  if (running > 1) {
+    queueText.textContent = `正在保存 ${running} 项${waiting ? ` · 队列还剩 ${waiting} 项` : ''}`;
+  } else {
+    const current = state.uploadQueue.find((task) => task.running) || state.uploadQueue[0];
+    const name = current && current.file && current.file.name ? current.file.name : '内容';
+    const short = name.length > 16 ? `${name.slice(0, 15)}…` : name;
+    queueText.textContent = `正在保存「${short}」${waiting ? ` · 队列还剩 ${waiting} 项` : ''}`;
+  }
+  queueBar.hidden = false;
+}
+
+/* 点发送：不在这里逐条存，而是把这一批塞进队列，由 pumpQueue 在后台并发处理。
+   这样界面不会卡住，用户可以马上接着选下一批 */
+function send() {
+  if (!state.pending.length) return;
 
   state.composer.commit();
   const keywords = state.composer.values();
-  const batch = state.pending.slice();
+  for (const p of state.pending) {
+    state.uploadQueue.push({
+      key: p.key,
+      file: p.file,
+      type: p.type,
+      url: p.url,
+      keywords: keywords.slice(),
+      // 房间也在这一刻定下来：排队期间切聊天室，内容仍存回发送时所在的那个房间
+      roomId: state.roomId || null,
+      running: false,
+    });
+  }
 
+  state.pending = [];
+  state.composer.clear();
+  renderPending();
+  updateSendBtn();
+  renderQueue();
+  haptic();
+  pumpQueue();
+}
+
+/* 并发处理队列：同时跑 3 条。
+   视频解码另算：小视频最多 2 路一起解，大视频独占（一个顶两个槽），
+   避免几个大视频同时解码把内存吃光 */
+const UPLOAD_CONCURRENCY = 3;
+const VIDEO_SLOT_TOTAL = 2;
+const VIDEO_HEAVY_BYTES = 80 * 1024 * 1024;
+let videoSlotsUsed = 0;
+
+async function pumpQueue() {
+  if (state.saving) return;
   state.saving = true;
   updateSendBtn();
 
-  let ok = 0;
-  let failed = 0;
-  let quotaHit = false;
-  let firstFailedName = '';
-  const doneKeys = new Set();
+  const stats = { ok: 0, failed: 0, degraded: 0, quotaHit: false, lazyCoverQueued: 0, firstFailedName: '' };
 
-  for (let i = 0; i < batch.length; i += 1) {
-    const p = batch[i];
-    pendingCount.textContent = `正在保存 ${i + 1}/${batch.length}…`;
-    try {
-      const info = p.type === 'file'
-        ? { thumb: null, width: 0, height: 0, duration: 0 }
-        : p.type === 'video'
-          ? await analyzeVideo(p.file)
-          : await analyzeImage(p.file);
+  const workers = [];
+  for (let i = 0; i < UPLOAD_CONCURRENCY; i += 1) workers.push(uploadWorker(stats));
+  await Promise.all(workers);
 
-      let meta = null;
-      if (p.type === 'video') {
-        try {
-          meta = await probeVideoFile(p.file);
-        } catch (err) {
-          meta = null;
-        }
-      }
-
-      const item = {
-        id: uid(),
-        type: p.type,
-        mime: p.file.type || (p.type === 'video' ? 'video/mp4' : p.type === 'file' ? 'application/octet-stream' : 'image/jpeg'),
-        name: p.file.name || '',
-        size: p.file.size,
-        width: info.width || 0,
-        height: info.height || 0,
-        duration: info.duration || 0,
-        keywords: keywords.slice(),
-        pinned: false,
-        pinnedAt: null,
-        createdAt: Date.now(),
-        fileModifiedAt: Number(p.file.lastModified) || 0,
-        meta,
-        thumb: info.thumb || null,
-      };
-      await saveItem(item, p.file);
-      state.lastAddedId = item.id;
-      doneKeys.add(p.key);
-      ok += 1;
-    } catch (err) {
-      console.error('保存失败', err);
-      failed += 1;
-      if (!firstFailedName && p.file.name) firstFailedName = p.file.name;
-      if (err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''))) {
-        quotaHit = true;
-      }
-    }
-  }
-
-  // 成功的从待发送区移走；失败的原样留下，用户可以移除或重试
-  for (const p of batch) {
-    if (doneKeys.has(p.key)) URL.revokeObjectURL(p.url);
-  }
-  state.pending = state.pending.filter((p) => !doneKeys.has(p.key));
   state.saving = false;
-
-  if (!failed) state.composer.clear();
-  renderPending();
   updateSendBtn();
+  renderQueue();
 
-  try {
-    await refresh();
-  } catch (err) {
-    console.error(err);
+  if (stats.lazyCoverQueued) {
+    setTimeout(() => { backfillCovers(2); }, 1600);
   }
 
-  if (state.lastAddedId) scrollToItem(state.lastAddedId);
-
+  const { ok, failed, degraded, quotaHit } = stats;
   if (quotaHit) {
     toast('本地空间不足，没存下的影像已留在待发送区。请先删除一些大文件', 3600);
   } else if (failed) {
-    const ext = (firstFailedName.split('.').pop() || '').toLowerCase();
+    const ext = (stats.firstFailedName.split('.').pop() || '').toLowerCase();
     const hint = /^(heic|heif)$/.test(ext)
       ? 'HEIC 请先在相册里转成 JPG'
-      : '文件可能已损坏或格式不受支持，换一张 JPG / PNG 或 MP4 试试';
-    const label = firstFailedName
-      ? `「${firstFailedName}」${failed > 1 ? ` 等 ${failed} 个文件` : ''}`
+      : '文件可能已损坏，或存储写入失败，换一个文件再试';
+    const label = stats.firstFailedName
+      ? `「${stats.firstFailedName}」${failed > 1 ? ` 等 ${failed} 个文件` : ''}`
       : `${failed} 个文件`;
     toast(`已保存 ${ok} 项；${label}读不出来，${hint}`, 4400);
-  } else if (ok) {
-    toast(keywords.length ? `已保存 ${ok} 项` : `已保存 ${ok} 项，未加关键词`, 2000);
-  } else {
-    toast('保存失败，请检查浏览器存储空间', 2600);
+  } else if (degraded) {
+    toast(`已保存 ${ok} 项；其中 ${degraded} 个视频系统解不了码，已按原文件原样存下（详情里可以导出）`, 4200);
+  } else if (ok > 1) {
+    toast(`已保存 ${ok} 项`, 2000);
   }
 
-  haptic();
+  // 全部存好才问要不要删手机里的原件：有一条没存下就先别动
+  if (ok && !failed) offerOriginalCleanup(ok);
 }
+
+/* 一个工人：不断领下一个还没开跑的任务，直到队列空 */
+async function uploadWorker(stats) {
+  while (true) {
+    const task = state.uploadQueue.find((item) => !item.running);
+    if (!task) return;
+    task.running = true;
+    renderQueue();
+
+    const result = await saveQueuedItem(task);
+
+    const at = state.uploadQueue.indexOf(task);
+    if (at >= 0) state.uploadQueue.splice(at, 1);
+
+    if (result.ok) {
+      stats.ok += 1;
+      if (result.degraded) stats.degraded += 1;
+      if (result.lazyCover) stats.lazyCoverQueued += 1;
+      URL.revokeObjectURL(task.url);
+      state.lastAddedId = result.id;
+      scheduleFeedRefresh();
+    } else {
+      stats.failed += 1;
+      if (!stats.firstFailedName && task.file && task.file.name) stats.firstFailedName = task.file.name;
+      if (result.quota) stats.quotaHit = true;
+      // 没存下的放回待发送区，用户可以移除或重试（关键词已经用完，需要重新加）
+      state.pending.push({ key: task.key, file: task.file, type: task.type, url: task.url });
+      renderPending();
+      updateSendBtn();
+    }
+    renderQueue();
+  }
+}
+
+/* 并发保存多条时刷新会撞车，这里合并成一次，且同一时刻只跑一个 refresh */
+let feedRefreshTimer = null;
+let feedRefreshAgain = false;
+let feedRefreshing = false;
+
+function scheduleFeedRefresh() {
+  if (feedRefreshTimer) return;
+  feedRefreshTimer = setTimeout(async () => {
+    feedRefreshTimer = null;
+    if (feedRefreshing) {
+      feedRefreshAgain = true;
+      return;
+    }
+    feedRefreshing = true;
+    try {
+      await refresh();
+    } catch (err) {
+      console.error(err);
+    }
+    feedRefreshing = false;
+    if (state.lastAddedId) scrollToItem(state.lastAddedId);
+    if (feedRefreshAgain) {
+      feedRefreshAgain = false;
+      scheduleFeedRefresh();
+    }
+  }, 120);
+}
+
+/* 视频解码槽：大视频占满全部槽位（独占），小视频可以两路并行 */
+async function acquireVideoSlot(file) {
+  const weight = file && file.size > VIDEO_HEAVY_BYTES ? VIDEO_SLOT_TOTAL : 1;
+  while (videoSlotsUsed + weight > VIDEO_SLOT_TOTAL) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  videoSlotsUsed += weight;
+  return weight;
+}
+
+function releaseVideoSlot(weight) {
+  videoSlotsUsed = Math.max(0, videoSlotsUsed - (weight || 1));
+}
+
+/* 存一条队列项，返回结果而不抛错（失败要让队列继续往下走） */
+async function saveQueuedItem(p) {
+  const keywords = p.keywords || [];
+  try {
+    let info;
+    let degradedItem = false;
+    let finalType = p.type;
+
+    if (p.type === 'file') {
+      info = { thumb: null, width: 0, height: 0, duration: 0 };
+    } else if (p.type === 'video') {
+      // 大视频先落地：只读文件头拿宽高时长（几十毫秒），封面留到后台补
+      const lazy = lazyCoverOn() && p.file.size > lazyCoverLimit();
+      if (lazy) {
+        const probe = await probeVideoFile(p.file).catch(() => null);
+        if (probe) {
+          info = {
+            thumb: null,
+            width: probe.width || 0,
+            height: probe.height || 0,
+            duration: probe.duration || 0,
+          };
+        } else {
+          // 连文件头都读不出来，还是走完整解码兜底
+          const weight = await acquireVideoSlot(p.file);
+          try {
+            info = await analyzeVideo(p.file);
+          } finally {
+            releaseVideoSlot(weight);
+          }
+        }
+      } else {
+        const weight = await acquireVideoSlot(p.file);
+        try {
+          info = await analyzeVideo(p.file);
+        } catch (analyzeError) {
+          // 系统解不了这个视频（编码/封装不支持、或读取超时）：
+          // 先试着自己解析 MP4 结构拿参数；连结构都读不出来就按文件保存，
+          // 无论如何都不丢用户的内容
+          const probe = await probeVideoFile(p.file).catch(() => null);
+          if (probe) {
+            info = {
+              thumb: null,
+              width: probe.width || 0,
+              height: probe.height || 0,
+              duration: probe.duration || 0,
+            };
+          } else {
+            info = { thumb: null, width: 0, height: 0, duration: 0 };
+            finalType = 'file';
+          }
+          degradedItem = true;
+        } finally {
+          releaseVideoSlot(weight);
+        }
+      }
+    } else {
+      info = await analyzeImage(p.file);
+    }
+
+    let meta = null;
+    if (p.type === 'video') {
+      try {
+        meta = await probeVideoFile(p.file);
+      } catch (err) {
+        meta = null;
+      }
+    }
+
+    const lazyCoverFlag = p.type === 'video' && !info.thumb && lazyCoverOn() && p.file.size > lazyCoverLimit();
+
+    const item = {
+      id: uid(),
+      type: finalType,
+      mime: p.file.type || (finalType === 'video' ? 'video/mp4' : finalType === 'file' ? 'application/octet-stream' : 'image/jpeg'),
+      name: p.file.name || '',
+      size: p.file.size,
+      width: info.width || 0,
+      height: info.height || 0,
+      duration: info.duration || 0,
+      keywords: keywords.slice(),
+      pinned: false,
+      pinnedAt: null,
+      createdAt: Date.now(),
+      fileModifiedAt: Number(p.file.lastModified) || 0,
+      meta,
+      thumb: info.thumb || null,
+      coverPending: lazyCoverFlag,
+      roomId: p.roomId === undefined ? (state.roomId || null) : p.roomId,
+    };
+    await saveItem(item, p.file);
+    return { ok: true, id: item.id, degraded: degradedItem, lazyCover: lazyCoverFlag };
+  } catch (err) {
+    console.error('保存失败', err);
+    const quota = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));
+    return { ok: false, quota };
+  }
+}
+
+/* 后台补封面：串行、一次最多几条，避免抢占解码和内存；
+   用户在看别的弹层、或者 App 切到后台时就先停下 */
+let coverJobRunning = false;
+
+async function backfillCovers(limit = 2) {
+  if (coverJobRunning) return;
+  if (!lazyCoverOn()) return;
+  if (!sheet.hidden) return;
+  if (state.saving) return;
+  if (document.visibilityState !== 'visible') return;
+
+  // 跨聊天室一起补：这里直接读库，不只补当前房间
+  let all = [];
+  try {
+    all = await listItems();
+  } catch (err) {
+    return;
+  }
+  const targets = all.filter((item) => item.type === 'video' && !item.thumb && item.coverPending);
+  if (!targets.length) return;
+
+  coverJobRunning = true;
+  let done = 0;
+
+  for (const target of targets.slice(0, limit)) {
+    try {
+      if (document.visibilityState !== 'visible' || !sheet.hidden) break;
+      const blob = await getMedia(target.id);
+      if (!blob) break;
+      const info = await analyzeVideo(blob);
+
+      if (info.thumb) {
+        await updateItem(target.id, {
+          thumb: info.thumb,
+          coverPending: false,
+          width: info.width || target.width,
+          height: info.height || target.height,
+          duration: info.duration || target.duration,
+        });
+        const fresh = state.items.find((i) => i.id === target.id);
+        if (fresh) {
+          fresh.thumb = info.thumb;
+          fresh.width = info.width || fresh.width;
+          fresh.height = info.height || fresh.height;
+          fresh.duration = info.duration || fresh.duration;
+          fresh.coverPending = false;
+          patchThumb(fresh);
+        }
+        done += 1;
+      } else {
+        // 解不出帧就别再反复试了，标记完成，用户还能手动「封面」加一张
+        await updateItem(target.id, { coverPending: false });
+        const fresh = state.items.find((i) => i.id === target.id);
+        if (fresh) fresh.coverPending = false;
+      }
+    } catch (err) {
+      // 单条失败不阻塞后面的
+    }
+    await new Promise((resolve) => setTimeout(resolve, 260));
+  }
+
+  coverJobRunning = false;
+  if (done) haptic();
+}
+
+/* 补到封面后就地替换这张卡片，不重排整个列表（不会跳滚动位置） */
+function patchThumb(item) {
+  if (!item || !item.thumb) return;
+  const btn = feed.querySelector(`[data-open="${item.id}"]`);
+  if (!btn) return;
+
+  const old = dropThumbUrl(item.id);
+  const url = thumbUrlFor(item);
+  let img = btn.querySelector('img');
+
+  if (!img) {
+    const ph = btn.querySelector('.ph');
+    if (ph) ph.remove();
+    img = document.createElement('img');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    btn.insertBefore(img, btn.firstChild);
+    const bubble = btn.closest('.bubble');
+    if (bubble) bubble.classList.add('has-media');
+  }
+  img.src = url;
+
+  const coverAdd = btn.parentElement && btn.parentElement.querySelector('[data-cover]');
+  if (coverAdd) coverAdd.remove();
+  if (old) URL.revokeObjectURL(old);
+}
+
+/* 存好后问一句：要不要删掉手机里的原文件。
+   只有 APK 里才有原生桥（网页版没有删本地文件的权限），所以这里静默跳过 */
+function offerOriginalCleanup(count) {
+  const bridge = window.AndroidBridge;
+  if (!bridge || typeof bridge.pendingOriginals !== 'function') return;
+
+  let info = null;
+  try {
+    info = JSON.parse(bridge.pendingOriginals() || '{}');
+  } catch (err) {
+    return;
+  }
+  const deletable = Number(info && info.deletable) || 0;
+  if (!deletable) return;
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>要删掉手机里的原文件吗？</h3>
+      <p>刚存进影匣的 ${count} 项已经在本地留好了，手机里还有 ${deletable} 个原文件。删掉能腾出空间，但影匣里就成了唯一一份——删掉的会进相册回收站，大约 30 天内还能恢复。</p>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-keeporiginals>先留着</button>
+      <button class="btn primary" data-deloriginals>删掉原文件</button>
+    </div>
+  `);
+}
+
+/* 原生删完（或用户在系统弹窗里取消）后回调 */
+window.__yingxiaDeleteResult = (ok) => {
+  if (ok) {
+    toast('已删掉手机里的原文件', 2400);
+    haptic();
+  } else {
+    toast('没有删除，原文件还在', 2200);
+  }
+};
 
 /* ------------------------------------------------------------------ 搜索 */
 function openSearch() {
@@ -1120,7 +2340,8 @@ function renderSearch() {
   };
 
   if (!query) {
-    const groups = kwKeywordGroups(null, 60);
+    // 搜索页列表不设数量上限：所有类别和关键词全部列出，靠滚动浏览
+    const groups = kwKeywordGroups(null, Infinity);
     const cloud = groups.length ? `
       <div class="cloud-title-row">
         <span class="cloud-title">按关键词找</span>
@@ -1173,7 +2394,7 @@ function renderSearch() {
 }
 
 function resultCard(item, tokens) {
-  const thumb = state.thumbUrls.get(item.id);
+  const thumb = thumbUrlFor(item);
   const isVideo = item.type === 'video';
   const isFile = item.type === 'file';
   const hasKw = (item.keywords || []).length > 0;
@@ -1657,7 +2878,7 @@ async function loadViewerMedia(item) {
 
   releaseViewerUrl();
   state.viewerUrl = URL.createObjectURL(blob);
-  const thumb = state.thumbUrls.get(item.id);
+  const thumb = thumbUrlFor(item);
 
   if (item.type === 'video') {
     viewerStage.innerHTML = `
@@ -1682,6 +2903,21 @@ async function loadViewerMedia(item) {
     if (video) {
       bindViewerControls(video);
       video.addEventListener('loadedmetadata', () => applyViewerRotation());
+      video.addEventListener('error', () => {
+        // 系统解码器解不了（编码/封装不支持）：给出说明和导出入口，别只留黑屏
+        const wrap = viewerStage.querySelector('.v-video-wrap');
+        if (!wrap || wrap.querySelector('.v-decode-fail')) return;
+        const tip = document.createElement('div');
+        tip.className = 'v-decode-fail';
+        tip.innerHTML = `<div class="vdf-box">
+          <b>这个视频当前设备解不了码</b>
+          <p>原文件已经存好了，可以导出后用别的播放器看。</p>
+          <button type="button" data-file-export="${item.id}">导出原文件</button>
+        </div>`;
+        wrap.appendChild(tip);
+        const controls = wrap.querySelector('.v-controls');
+        if (controls) controls.classList.add('gone');
+      });
       applyViewerRotation();
       applyViewerBrightness();
       video.play().catch(() => { /* 自动播放被拦截时由用户点播放 */ });
@@ -1984,7 +3220,7 @@ async function openMediaInfo(id) {
 let connectPair = null;
 
 function connectThumbHtml(item) {
-  const thumb = state.thumbUrls.get(item.id);
+  const thumb = thumbUrlFor(item);
   const isVideo = item.type === 'video';
   return `${thumb ? `<img src="${thumb}" alt="" loading="lazy">` : `<span class="cc-ph">${icon(item.type === 'file' ? 'file' : isVideo ? 'film' : 'image', 22)}</span>`}
     ${isVideo && item.duration > 0 ? `<span class="cc-dur">${fmtDur(item.duration)}</span>` : ''}`;
@@ -2185,6 +3421,7 @@ async function createGroup() {
     pinnedAt: wasPinned ? Date.now() : null,
     createdAt: Date.now(),
     layout: pair.layout === 'col' ? 'col' : 'row',
+    roomId: state.roomId || null,
   };
 
   try {
@@ -2224,10 +3461,12 @@ function openGroupActions(groupId) {
       <p>${typeNoun(a.type)} · ${items.length} ${typeMeasure(a.type)} · ${fmtBytes(totalSize)} · 共用关键词</p>
     </div>
     <div class="sheet-list">
+      <button class="sheet-row" data-gact="select">${icon('check', 18)}多选<span class="sub">整组一起选中，可批量操作</span></button>
       ${items.length < GROUP_MAX ? `<button class="sheet-row" data-gact="add">${icon('plus', 18)}继续添加<span class="sub">最多 ${GROUP_MAX} 个</span></button>` : ''}
       <button class="sheet-row" data-gact="pin">${icon('pin', 18)}${group.pinned ? '取消置顶' : '置顶'}<span class="sub">${group.pinned ? '放回影像流' : '把这个卡片固定在顶部'}</span></button>
       <button class="sheet-row" data-gact="edit">${icon('tag', 18)}编辑关键词<span class="sub">${keywords.length} 个 · ${items.length} 个共用</span></button>
       <button class="sheet-row" data-gact="layout">${icon('grid', 18)}排列方式<span class="sub">${layoutText}</span></button>
+      ${shareTargets().length ? `<button class="sheet-row" data-gact="share">${icon('tag', 18)}分享到聊天室<span class="sub">整组复制或移动</span></button>` : ''}
       <button class="sheet-row" data-gact="swap">${icon('swipe', 18)}换一下顺序<span class="sub">把第一个移到最后</span></button>
       <button class="sheet-row" data-gact="unlink">${icon('link', 18)}拆开连接<span class="sub">${items.length} 个回到影像流</span></button>
       <button class="sheet-row danger" data-gact="delete">${icon('trash', 18)}删除整组<span class="sub">${fmtBytes(totalSize)}</span></button>
@@ -2295,25 +3534,22 @@ function openGroupDeleteConfirm(groupId) {
 
   state.sheetGroupId = groupId;
   state.confirm = async () => {
-    for (const item of items) {
-      await deleteItem(item.id);
-    }
+    await trashItems(items.map((item) => item.id));
     await deleteGroup(groupId);
-    if (state.viewerId && items.some((item) => item.id === state.viewerId)) closeViewer();
     hideSheet();
     await refresh();
-    toast('已删除整组', 1600);
+    toast('整组已移入回收站', 1600);
     haptic();
   };
 
   showSheet(`
     <div class="sheet-head">
-      <h3>删除整组影像？</h3>
-      <p>${items.length} 个文件和关键词都会从本机移除，无法恢复。共 ${fmtBytes(totalSize)}。</p>
+      <h3>把整组移入回收站？</h3>
+      <p>${items.length} 个文件会进入回收站保留 7 天，期间可以恢复。共 ${fmtBytes(totalSize)}。</p>
     </div>
     <div class="sheet-actions">
       <button class="btn ghost" data-close>取消</button>
-      <button class="btn danger" data-confirm>删除整组</button>
+      <button class="btn danger" data-confirm>移入回收站</button>
     </div>
   `);
 }
@@ -2345,10 +3581,12 @@ function openActions(id) {
     </div>
     ${mediaFacts(item)}
     <div class="sheet-list">
+      <button class="sheet-row" data-act="select">${icon('check', 18)}多选<span class="sub">批量删除、导出或加关键词</span></button>
       <button class="sheet-row" data-act="pin">${icon('pin', 18)}${item.pinned ? '取消置顶' : '置顶'}<span class="sub">${item.pinned ? '放回影像流' : '固定在顶部'}</span></button>
       <button class="sheet-row" data-act="edit">${icon('tag', 18)}编辑关键词<span class="sub">${(item.keywords || []).length} 个</span></button>
       ${item.type === 'video' ? `<button class="sheet-row" data-act="cover">${icon('image', 18)}封面<span class="sub">${item.thumb ? '自定义一帧或相册图片' : '还没有封面，点此添加'}</span></button>` : ''}
       <button class="sheet-row" data-act="connect">${icon('link', 18)}连接另一${typeMeasure(item.type)}<span class="sub">放进同一个框</span></button>
+      ${shareTargets().length ? `<button class="sheet-row" data-act="share">${icon('tag', 18)}分享到聊天室<span class="sub">复制或移动到别的聊天室</span></button>` : ''}
       <button class="sheet-row" data-act="export">${icon('downloadBox', 18)}导出<span class="sub">${IS_APP ? '存到 下载/影匣' : '存到相册或分享'}</span></button>
       <button class="sheet-row danger" data-act="delete">${icon('trash', 18)}删除</button>
     </div>
@@ -2508,9 +3746,15 @@ function openKwCatManager() {
 }
 
 function renderKwCatManager() {
+  const keepScroll = sheet.scrollTop;
+  const focusCat = state.kwCatAdding;
+  // 重渲染前先记住：焦点是不是本来就在这个输入框里（在输入的才还回去）
+  const typing = Boolean(document.activeElement) && document.activeElement.id === 'kwCatNewKw';
   const known = keywordList();
   const assigned = kwCatMap();
-  const unassigned = known.filter((k) => !assigned.has(k.text.toLowerCase()));
+  const unassigned = known
+    .filter((k) => !assigned.has(k.text.toLowerCase()))
+    .sort((a, b) => kwCompare(a.text, b.text));
   const cats = kwCatsSorted();
 
   const newBlock = `
@@ -2567,7 +3811,7 @@ function renderKwCatManager() {
         </span>
       </div>` : '';
 
-    return `<div class="kwcat-block">
+    return `<div class="kwcat-block" data-cat="${cat.id}">
       ${head}
       ${chips}
       ${!renaming && !adding ? `<button type="button" class="kwcat-addbtn" data-kwcatadding="${cat.id}">+ 归类关键词到这里</button>` : ''}
@@ -2579,13 +3823,34 @@ function renderKwCatManager() {
   showSheet(`
     <div class="sheet-head">
       <h3>关键词类别</h3>
-      <p>把关键词手动归到类别里，比如「角色」「场景」。添加关键词和搜索时按类别挑选，搜索还能叠加多个类别精准筛选。</p>
+      <p>把关键词手动归到类别里，比如「角色」「场景」。类别和关键词都只属于<b>当前这个聊天室</b>，换聊天室会换成那一套，互不影响。</p>
     </div>
     ${newBlock}
     ${catBlocks || '<div class="kwcat-empty-block">还没有类别。先创建一个，比如「角色」或「场景」。</div>'}
     <div class="kwcat-hint">归类只影响挑选方式，不改影像上的关键词；删除类别后，里面的词会回到未归类状态。</div>
     <div class="sheet-actions"><button class="btn ghost" data-close>完成</button></div>
   `);
+
+  // showSheet 会把弹层滚回顶部，这里恢复原来的位置
+  sheet.scrollTop = keepScroll;
+
+  // 新建类别后滚到新块，避免它追加在列表底部看不到
+  if (state.kwCatScroll) {
+    const target = sheetBody.querySelector(`[data-cat="${state.kwCatScroll}"]`);
+    state.kwCatScroll = null;
+    if (target) requestAnimationFrame(() => target.scrollIntoView({ block: 'center', behavior: 'auto' }));
+  }
+
+  // 只有「用户本来就在这个输入框里打字」时才在重渲染后把焦点还回去。
+  // 点「+ 归类关键词到这里」、点候选词都不抢焦点，免得手机上自动弹出键盘挡住内容
+  if (typing) {
+    const input = $('#kwCatNewKw');
+    if (input) {
+      setTimeout(() => {
+        if (state.kwCatAdding === focusCat) input.focus({ preventScroll: true });
+      }, 30);
+    }
+  }
 
   const bindEnter = (selector, action) => {
     const el = $(selector);
@@ -2625,10 +3890,12 @@ async function kwCatCreate() {
     toast('类别最多 12 个', 1600);
     return;
   }
-  const cat = { id: uid(), name, keywords: [], createdAt: Date.now() };
+  // 类别归属当前聊天室：词库和类别都按房间彻底分开
+  const cat = { id: uid(), name, keywords: [], createdAt: Date.now(), roomId: state.roomId || null };
   await saveKwCat(cat);
   state.kwCats.push(cat);
   state.kwCatAdding = cat.id;
+  state.kwCatScroll = cat.id;
   haptic();
   renderKwCatManager();
 }
@@ -2681,7 +3948,7 @@ async function kwCatAddKeyword(catId, raw) {
 
   cat.keywords = cat.keywords || [];
   if (!cat.keywords.some((k) => k.toLowerCase() === lower)) {
-    cat.keywords.push(value);
+    cat.keywords = kwSorted([...cat.keywords, value]);
     await updateKwCat(catId, { keywords: cat.keywords });
   }
   haptic();
@@ -2700,6 +3967,228 @@ async function kwCatRemoveKeyword(catId, keyword) {
   renderKwCatManager();
 }
 
+/* ------------------------------------------------------------------ 多选 */
+function selectedIds() {
+  return [...state.selected];
+}
+
+function startSelect(id) {
+  hideSheet();
+  // 多选会跨筛选范围操作，先回到全部视图，避免“只选了看到的却删掉更多”
+  resetSideFilters();
+  state.selectMode = true;
+  state.selected = new Set(id ? [id] : []);
+  appEl.classList.add('selecting');
+  selectTop.hidden = false;
+  selectActions.hidden = false;
+  renderSideRail();
+  renderFilterBar();
+  renderFeed();
+  paintSelection();
+  haptic();
+}
+
+function exitSelect() {
+  if (!state.selectMode) return;
+  state.selectMode = false;
+  state.selected = new Set();
+  appEl.classList.remove('selecting');
+  selectTop.hidden = true;
+  selectActions.hidden = true;
+  feed.querySelectorAll('.msg.picked').forEach((el) => el.classList.remove('picked'));
+}
+
+function paintSelection() {
+  const count = state.selected.size;
+  selectCount.textContent = count ? `已选 ${count} 项` : '选择影像';
+  const all = state.items.length > 0 && count >= state.items.length;
+  selectAllBtn.textContent = all ? '取消全选' : '全选';
+  selectActions.querySelectorAll('[data-sact]').forEach((btn) => {
+    btn.disabled = count === 0;
+  });
+
+  feed.querySelectorAll('.msg[data-id], .msg[data-group]').forEach((el) => {
+    if (el.dataset.id) {
+      el.classList.toggle('picked', state.selected.has(el.dataset.id));
+      return;
+    }
+    const group = state.groups.find((item) => item.id === el.dataset.group);
+    const picked = group ? group.itemIds.length > 0 && group.itemIds.every((id) => state.selected.has(id)) : false;
+    el.classList.toggle('picked', picked);
+  });
+}
+
+function toggleSelectMsg(el) {
+  if (!el) return;
+  if (el.dataset.group) {
+    const group = state.groups.find((item) => item.id === el.dataset.group);
+    if (!group) return;
+    const all = group.itemIds.every((id) => state.selected.has(id));
+    group.itemIds.forEach((id) => {
+      if (all) state.selected.delete(id);
+      else state.selected.add(id);
+    });
+  } else if (el.dataset.id) {
+    if (state.selected.has(el.dataset.id)) state.selected.delete(el.dataset.id);
+    else state.selected.add(el.dataset.id);
+  }
+  haptic();
+  paintSelection();
+}
+
+function openBatchDeleteConfirm() {
+  const ids = selectedIds();
+  if (!ids.length) return;
+  const items = ids.map((id) => state.items.find((item) => item.id === id)).filter(Boolean);
+  const total = items.reduce((sum, item) => sum + (item.size || 0), 0);
+  const touchesGroup = state.groups.some((group) => group.itemIds.some((id) => ids.includes(id)));
+
+  state.confirm = async () => {
+    await trashItems(ids);
+    hideSheet();
+    exitSelect();
+    await refresh();
+    toast(`已移入回收站 ${items.length} 项`, 2000);
+    haptic();
+  };
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>把选中的 ${items.length} 项移入回收站？</h3>
+      <p>共 ${fmtBytes(total)}，会保留 7 天，期间可以恢复。${touchesGroup ? '涉及连接分组的会先拆开分组。' : ''}</p>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn danger" data-confirm>移入回收站</button>
+    </div>
+  `);
+}
+
+async function exportSelected() {
+  const ids = selectedIds();
+  if (!ids.length) return;
+  exitSelect();
+
+  let ok = 0;
+  for (let i = 0; i < ids.length; i += 1) {
+    if (IS_APP) toast(`正在导出 ${i + 1}/${ids.length}…`, 60000);
+    if (await exportItem(ids[i], true)) ok += 1;
+  }
+  hideToast();
+  if (!ok) {
+    toast('导出失败');
+    return;
+  }
+  toast(IS_APP
+    ? `已导出 ${ok} 项到 下载/影匣`
+    : `已开始导出 ${ok} 项，浏览器可能询问是否允许多文件下载`, 3200);
+}
+
+function openBatchKeywordEditor() {
+  const ids = selectedIds();
+  if (!ids.length) return;
+  state.batchIds = ids;
+  state.editEditor = null;
+  state.editGroupId = null;
+  state.sheetItemId = null;
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>给 ${ids.length} 项加关键词</h3>
+      <p>新关键词会追加到每一项，不会覆盖原来的词。</p>
+    </div>
+    <div class="edit-wrap">
+      <div class="kw-field" id="editField" data-placeholder="例如：海边 日落 旅行">
+        <div class="kw-chips" id="editChips"></div>
+        <input id="editInput" type="text" autocomplete="off" spellcheck="false" aria-label="批量添加关键词">
+      </div>
+    </div>
+    <div class="kw-history" id="kwHistory" hidden>
+      <div class="kw-history-head"><span>关键词</span><span>点一下添加</span></div>
+      <div class="kw-history-list" id="kwHistoryList"></div>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn primary" id="batchKwSave">添加到 ${ids.length} 项</button>
+    </div>
+  `);
+
+  const field = $('#editField');
+  const chips = $('#editChips');
+  const input = $('#editInput');
+  const historyWrap = $('#kwHistory');
+  const historyList = $('#kwHistoryList');
+  let editor = null;
+
+  const paintHistory = () => {
+    if (!editor) return;
+    const chosen = new Set(editor.values().map((v) => v.toLowerCase()));
+    const groups = kwKeywordGroups(chosen, 80);
+    if (!groups.length) {
+      historyWrap.hidden = true;
+      historyList.innerHTML = '';
+      return;
+    }
+    historyWrap.hidden = false;
+    historyList.innerHTML = groups.map((g) => `
+      ${g.cat || state.kwCats.length ? `<div class="kw-cat-name ${g.cat ? '' : 'muted'}">${g.cat ? escapeHtml(g.cat.name) : '未归类'}</div>` : ''}
+      ${g.kws.map((k) => `<button type="button" class="history-chip" data-history="${escapeHtml(k.text)}">${escapeHtml(k.text)}</button>`).join('')}
+    `).join('');
+  };
+
+  editor = chipEditor(field, chips, input, [], paintHistory);
+  state.editEditor = editor;
+  paintHistory();
+
+  historyList.addEventListener('pointerdown', (event) => {
+    const btn = event.target.closest('[data-history]');
+    if (!btn) return;
+    event.preventDefault();
+    if (editor.add(btn.dataset.history)) haptic();
+  });
+
+  if (historyWrap.hidden) setTimeout(() => input.focus(), 300);
+}
+
+async function saveBatchKeywords() {
+  const editor = state.editEditor;
+  const ids = state.batchIds;
+  if (!editor || !ids.length) return;
+
+  editor.commit();
+  const keywords = editor.values();
+  if (!keywords.length) {
+    toast('先输入关键词', 1600);
+    return;
+  }
+
+  const set = new Set(ids);
+  const remain = new Set(ids);
+  let touched = 0;
+
+  // 整组都被选中时，加到组关键词上，避免组内影像各自加词看不到
+  for (const group of state.groups) {
+    if (!group.itemIds.length || !group.itemIds.every((id) => set.has(id))) continue;
+    const merged = [...new Set([...(group.keywords || []), ...keywords])];
+    await updateGroup(group.id, { keywords: merged });
+    group.itemIds.forEach((id) => remain.delete(id));
+    touched += 1;
+  }
+
+  for (const id of remain) {
+    const item = state.items.find((i) => i.id === id);
+    if (!item) continue;
+    const merged = [...new Set([...(item.keywords || []), ...keywords])];
+    await updateItem(id, { keywords: merged });
+    touched += 1;
+  }
+
+  hideSheet();
+  await refresh();
+  toast(`已更新 ${touched} 组内容的关键词`, 2000);
+  haptic();
+}
+
 /* ------------------------------------------------------------------ 导出 */
 function bufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -2711,11 +4200,11 @@ function bufferToBase64(buffer) {
   return btoa(binary);
 }
 
-async function exportToAndroid(blob, name, mime) {
+async function exportToAndroid(blob, name, mime, quiet = false) {
   const bridge = window.AndroidBridge;
   if (!bridge || typeof bridge.beginExport !== 'function') return false;
 
-  toast('正在导出…', 1200);
+  if (!quiet) toast('正在导出…', 1200);
   let started = false;
   try {
     started = bridge.beginExport(name, mime);
@@ -2739,7 +4228,7 @@ async function exportToAndroid(blob, name, mime) {
 
     // 旧版本桥接只会返回 true，这里兜底拼出路径
     const location = saved === true ? `下载/影匣/${name}` : String(saved);
-    showExportDone(location);
+    if (!quiet) showExportDone(location);
     return true;
   } catch (err) {
     console.error('导出失败', err);
@@ -2804,40 +4293,40 @@ function showExportDone(location) {
   `);
 }
 
-async function exportItem(id) {
+async function exportItem(id, quiet = false) {
   const item = state.items.find((i) => i.id === id);
-  if (!item) return;
+  if (!item) return false;
 
   let blob = null;
   try {
     blob = await getMedia(id);
   } catch (err) {
     toast('读取文件失败');
-    return;
+    return false;
   }
   if (!blob) {
     toast('文件已丢失');
-    return;
+    return false;
   }
 
   const name = uidNameFor(item);
 
   if (IS_APP) {
-    await exportToAndroid(blob, name, item.mime || blob.type || 'application/octet-stream');
-    return;
+    return exportToAndroid(blob, name, item.mime || blob.type || 'application/octet-stream', quiet);
   }
 
   const file = new File([blob], name, { type: item.mime || blob.type || 'application/octet-stream' });
 
-  if (navigator.canShare && navigator.share) {
+  // 批量导出时不逐个弹分享面板，直接走下载
+  if (!quiet && navigator.canShare && navigator.share) {
     try {
       if (navigator.canShare({ files: [file] })) {
         await navigator.share({ files: [file] });
-        toast('已通过分享保存，具体位置取决于你选择的相册或文件应用', 3000);
-        return;
+        if (!quiet) toast('已通过分享保存，具体位置取决于你选择的相册或文件应用', 3000);
+        return true;
       }
     } catch (err) {
-      if (err && err.name === 'AbortError') return;
+      if (err && err.name === 'AbortError') return false;
     }
   }
 
@@ -2849,7 +4338,241 @@ async function exportItem(id) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 6000);
-  toast('已开始下载，可在浏览器的下载记录里查看', 2600);
+  if (!quiet) toast('已开始下载，可在浏览器的下载记录里查看', 2600);
+  return true;
+}
+
+/* ------------------------------------------------------------------ 回收站 */
+const TRASH_KEEP_DAYS = 7;
+
+async function openTrash() {
+  let deleted = [];
+  try {
+    deleted = await listDeletedItems();
+  } catch (err) {
+    toast('回收站读取失败');
+    return;
+  }
+  state.trashItems = deleted;
+  state.trashCount = deleted.length;
+
+  if (!deleted.length) {
+    showSheet(`
+      <div class="sheet-head">
+        <h3>回收站</h3>
+        <p>删除的影像会在这里保留 ${TRASH_KEEP_DAYS} 天，之后自动清除。</p>
+      </div>
+      <div class="trash-empty">${icon('trash', 24)}<p>回收站是空的</p></div>
+      <div class="sheet-actions"><button class="btn ghost" data-close>关闭</button></div>
+    `);
+    return;
+  }
+
+  const total = deleted.reduce((sum, item) => sum + (item.size || 0), 0);
+  const rows = deleted.map((item) => {
+    const left = Math.max(0, Math.ceil(TRASH_KEEP_DAYS - (Date.now() - item.deletedAt) / 86400000));
+    const label = (item.keywords && item.keywords.length)
+      ? item.keywords.slice(0, 2).join(' · ')
+      : (item.name || typeNoun(item.type));
+    const iconName = item.type === 'video' ? 'film' : item.type === 'file' ? 'file' : 'image';
+    return `<div class="trash-row">
+      <span class="trash-ic">${icon(iconName, 16)}</span>
+      <span class="trash-main">
+        <b>${escapeHtml(label)}</b>
+        <em>${fmtBytes(item.size)} · 剩余 ${left} 天</em>
+      </span>
+      <button class="trash-restore" data-restore="${item.id}">恢复</button>
+    </div>`;
+  }).join('');
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>回收站</h3>
+      <p>保留 ${TRASH_KEEP_DAYS} 天，之后自动清除。恢复后会回到影像流，原来的连接分组不会恢复。</p>
+    </div>
+    <div class="trash-tools">
+      <span>${deleted.length} 项 · ${fmtBytes(total)}</span>
+      <button class="link-btn" id="trashRestoreAll">全部恢复</button>
+    </div>
+    <div class="trash-list">${rows}</div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-close>关闭</button>
+      <button class="btn danger" id="trashEmpty">清空回收站</button>
+    </div>
+  `);
+}
+
+async function restoreTrashItem(id) {
+  try {
+    await restoreItem(id);
+  } catch (err) {
+    toast('恢复失败');
+    return;
+  }
+  // 重开回收站弹层时保留滚动位置，避免恢复一项就跳回顶部
+  const keepScroll = sheet.scrollTop;
+  await refresh();
+  await openTrash();
+  sheet.scrollTop = keepScroll;
+  toast('已恢复，回到影像流底部', 1800);
+  haptic();
+}
+
+async function restoreAllTrash() {
+  const items = [...(state.trashItems || [])];
+  if (!items.length) return;
+  for (const item of items) {
+    await restoreItem(item.id);
+  }
+  hideSheet();
+  await refresh();
+  toast(`已恢复 ${items.length} 项`, 2000);
+  haptic();
+}
+
+function openTrashEmptyConfirm() {
+  const items = [...(state.trashItems || [])];
+  if (!items.length) return;
+  const total = items.reduce((sum, item) => sum + (item.size || 0), 0);
+
+  state.confirm = async () => {
+    for (const item of items) {
+      await deleteItem(item.id);
+    }
+    hideSheet();
+    await refresh();
+    toast('回收站已清空', 1800);
+    haptic();
+  };
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>彻底删除回收站里的 ${items.length} 项？</h3>
+      <p>共 ${fmtBytes(total)}，删除后无法恢复。</p>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn danger" data-confirm>彻底删除</button>
+    </div>
+  `);
+}
+
+/* ------------------------------------------------------------ 整库打包导出 */
+function archiveName() {
+  const now = new Date();
+  return `影匣-数据-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.zip`;
+}
+
+async function openExportAllConfirm() {
+  // 导出是全量的，统计也要用全量（含所有聊天室）
+  const allItems = await listItems();
+  const count = allItems.length;
+  if (!count) {
+    toast('当前空间还没有内容', 1800);
+    return;
+  }
+  const total = allItems.reduce((sum, item) => sum + (item.size || 0), 0);
+  const roomCount = loadSideRooms().length;
+  const privateWarn = state.space === 'private'
+    ? '<br><b>当前在私密模式：</b>zip 会包含私密空间的全部内容，保存到下载目录后其他人也能看到。'
+    : '';
+
+  state.confirm = async () => {
+    hideSheet();
+    await exportArchive();
+  };
+
+  showSheet(`
+    <div class="sheet-head">
+      <h3>导出全部数据？</h3>
+      <p>把当前空间的影像原文件、关键词和分组打包成一个 zip，不联网、不经过任何服务器。</p>
+    </div>
+    <div class="info-group">
+      <div class="info-title">将打包</div>
+      ${infoRow('内容', `${count} 项影像 / 文件`)}
+      ${infoRow('聊天室', roomCount ? `主聊天室 + ${roomCount} 个` : '仅主聊天室')}
+      ${infoRow('原始大小', fmtBytes(total))}
+      ${infoRow('保存位置', IS_APP ? '下载/影匣' : '浏览器下载目录')}
+    </div>
+    <div class="settings-note">
+      zip 内含 manifest.json（关键词、分组等元数据）、files/（原文件）和 thumbs/（缩略图）。回收站里的内容不会打包。${privateWarn}
+    </div>
+    <div class="sheet-actions">
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn primary" data-confirm>开始打包</button>
+    </div>
+  `);
+}
+
+async function exportArchive() {
+  // 导出始终是全量的：所有聊天室 + 主聊天室
+  const [allItems, allGroups, allCats] = await Promise.all([listItems(), listGroups(), listKwCats()]);
+  const items = [...allItems].sort((a, b) => a.createdAt - b.createdAt);
+  if (!items.length) {
+    toast('当前空间还没有内容');
+    return;
+  }
+
+  toast('正在整理数据…', 120000);
+  try {
+    const entries = [];
+    const manifest = {
+      app: 'yingxia',
+      format: 1,
+      space: state.space,
+      exportedAt: new Date().toISOString(),
+      rooms: loadSideRooms(),
+      items: [],
+      groups: allGroups,
+      kwCats: allCats,
+    };
+
+    for (const item of items) {
+      let blob = null;
+      try { blob = await getMedia(item.id); } catch (err) { blob = null; }
+      if (!blob) continue;
+
+      const { thumb, ...meta } = item;
+      const mediaPath = `files/${uidNameFor(item)}`;
+      const thumbPath = thumb ? `thumbs/${item.id}.${thumb.type === 'image/png' ? 'png' : 'jpg'}` : null;
+      entries.push({ name: mediaPath, blob });
+      if (thumb && thumbPath) entries.push({ name: thumbPath, blob: thumb });
+      manifest.items.push({ ...meta, mediaPath, thumbPath });
+    }
+
+    if (!manifest.items.length) {
+      hideToast();
+      toast('没有可导出的文件');
+      return;
+    }
+
+    const manifestBlob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+    const files = [{ name: 'manifest.json', blob: manifestBlob }, ...entries];
+    const zip = await buildZip(files, (done, total) => {
+      if (done === total || done % 3 === 0) toast(`正在打包 ${done}/${total}…`, 600000);
+    });
+
+    const name = archiveName();
+    if (IS_APP) {
+      await exportToAndroid(zip, name, 'application/zip');
+      return;
+    }
+
+    const url = URL.createObjectURL(zip);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    hideToast();
+    toast('已开始下载 zip，可在浏览器下载记录里查看', 3000);
+  } catch (err) {
+    console.error('打包失败', err);
+    hideToast();
+    toast(err && err.message ? err.message : '打包失败', 3200);
+  }
 }
 
 /* ------------------------------------------------------------------ 弹层 */
@@ -2886,6 +4609,7 @@ function hideSheet() {
   state.sheetGroupId = null;
   state.confirm = null;
   state.sheetItemId = null;
+  state.batchIds = [];
   clearInterval(state.confirmTimer);
   state.confirmTimer = null;
 
@@ -2905,12 +4629,10 @@ function openDeleteConfirm(id) {
 
   state.sheetItemId = id;
   state.confirm = async () => {
-    await deleteItem(id);
-    if (group) await deleteGroup(group.id);
-    if (state.viewerId === id) closeViewer();
+    await trashItems([id]);
     hideSheet();
     await refresh();
-    toast(group ? '已删除并拆开连接' : '已删除', 1600);
+    toast('已移入回收站，7 天内可恢复', 2000);
     haptic();
   };
 
@@ -2922,23 +4644,40 @@ function openDeleteConfirm(id) {
   showSheet(`
     <div class="sheet-head">
       <h3>删除这份${kindText}？</h3>
-      <p>删除后无法恢复。${group ? '它在连接里，删除会同时拆开连接，另一份会回到影像流。' : '文件会从本机永久移除。'}</p>
+      <p>会移到回收站保留 7 天，期间可以恢复。${group ? '它在连接里，删除会同时拆开连接，另一份会回到影像流。' : ''}</p>
     </div>
     <div class="info-group">
-      <div class="info-title">将删除</div>
+      <div class="info-title">将移除</div>
       ${infoRow('文件', item.name || '未命名')}
       ${infoRow('类型', mediaTypeText(item))}
       ${infoRow('大小', fmtBytes(item.size))}
       ${kwText ? infoRow('关键词', kwText) : ''}
     </div>
     <div class="settings-note">
-      如果还想留一份，请先取消，再点「导出」保存到手机。
+      回收站里的内容会在 7 天后自动清除；想立刻彻底删除，可以到「设置 → 回收站」里清空。
     </div>
     <div class="sheet-actions">
       <button class="btn ghost" data-close>取消</button>
-      <button class="btn danger" data-confirm>永久删除</button>
+      <button class="btn danger" data-confirm>移入回收站</button>
     </div>
   `);
+}
+
+/* 把影像移入回收站：软删除前先维护连接分组，
+   组内剩下的不足两个就整组拆掉，和原来的删除行为一致 */
+async function trashItems(ids) {
+  const set = new Set(ids);
+  for (const group of [...state.groups]) {
+    const hit = group.itemIds.filter((id) => set.has(id));
+    if (!hit.length) continue;
+    const remain = group.itemIds.filter((id) => !set.has(id));
+    if (remain.length < 2) await deleteGroup(group.id);
+    else await updateGroup(group.id, { itemIds: remain });
+  }
+  for (const id of ids) {
+    if (state.viewerId === id) closeViewer();
+    await softDeleteItem(id);
+  }
 }
 
 /* ------------------------------------------------------------------ 设置 */
@@ -3155,14 +4894,69 @@ function lockApp() {
   return true;
 }
 
-function openPasscodeSetup() {
+function openPasscodeSetup(onSuccess) {
   hideSheet();
-  openLockScreen('setup', { onSuccess: () => openSettings() });
+  openLockScreen('setup', { onSuccess: onSuccess || (() => openSettings()) });
 }
 
 function openVerifyLock(reason, onSuccess) {
   hideSheet();
   openLockScreen('verify', { reason, cancelable: true, onSuccess });
+}
+
+async function enterPrivateMode() {
+  if (state.space === 'private') return;
+  if (await activateSpace('private')) {
+    haptic();
+    toast('已进入私密模式', 1800);
+  }
+}
+
+async function exitPrivateMode() {
+  if (state.space !== 'private') return false;
+  const ok = await activateSpace('normal');
+  if (ok) toast('已返回正常模式', 1800);
+  return ok;
+}
+
+/* 切换空间时清掉所有临时状态，避免把上一个空间的内容带过去 */
+async function activateSpace(space) {
+  const previous = state.space;
+  if (space === previous) return true;
+
+  hideSheet();
+  exitSelect();
+  if (!viewer.hidden) closeViewer();
+  if (!searchView.hidden) closeSearch();
+  if (!kwSuggest.hidden) kwSuggest.hidden = true;
+  clearPending();
+  if (state.composer) state.composer.clear();
+  state.query = '';
+  state.searchKw.clear();
+  state.lastAddedId = null;
+  state.roomId = null;
+  state.roomScroll = {};
+  feed.scrollTop = 0;
+
+  try {
+    await switchSpace(space);
+    state.space = space;
+    // 每个空间记住各自的聊天室
+    restoreCurrentRoom();
+    await refresh();
+    return true;
+  } catch (err) {
+    console.error('切换数据空间失败', err);
+    state.space = previous;
+    try {
+      await switchSpace(previous);
+      await refresh();
+    } catch (restoreErr) {
+      console.error('恢复数据空间失败', restoreErr);
+    }
+    toast('切换失败，请重试', 2600);
+    return false;
+  }
 }
 
 function openLockSettings() {
@@ -3204,7 +4998,7 @@ function openForgotPasscode() {
 
 async function forgotWipe() {
   try {
-    await clearAll();
+    await resetAllSpaces();
     removePasscode();
     resetAttempts();
     closeLockScreen();
@@ -3255,7 +5049,7 @@ function bindLockEvents() {
       lockHelp.innerHTML = `
         <div class="lock-help-card">
           <h3>再确认一次</h3>
-          <p>清空后，<b>${state.items.length} 段影像</b>、全部关键词、关键词类别和连接分组都会永久删除，无法恢复。</p>
+          <p>清空后，<b>${state.allItemCount || 0} 段影像</b>（含所有聊天室）、全部关键词、关键词类别和连接分组都会永久删除，无法恢复。</p>
           <div class="lock-help-actions">
             <button class="btn ghost" data-lockhelp="cancel">取消</button>
             <button class="btn danger" data-lockhelp="confirm">永久清空</button>
@@ -3307,7 +5101,7 @@ function bindLockEvents() {
 }
 
 function openSettings() {
-  const totalSize = state.items.reduce((sum, i) => sum + (i.size || 0), 0);
+  const totalSize = state.allItemSize || 0;
   const kws = keywordList().length;
 
   const noteHtml = IS_APP
@@ -3321,7 +5115,7 @@ function openSettings() {
     </div>
     <div class="storage-card">
       <div class="storage-top">
-        <b>${state.items.length} 段影像 · ${fmtBytes(totalSize)}</b>
+        <b>${state.allItemCount || 0} 段影像 · ${fmtBytes(totalSize)}</b>
         <span id="storageQuota">统计中…</span>
       </div>
       <div class="bar"><i id="storageBar"></i></div>
@@ -3329,20 +5123,24 @@ function openSettings() {
     <div class="group-title">浏览</div>
     <div class="sheet-list">
       <button class="sheet-row" id="swipeDirBtn">${icon('swipe', 18)}滑动方向<span class="sub" id="swipeDirState">${swipeDirectionLabel()}</span></button>
-      <button class="sheet-row" id="kwCatBtn">${icon('grid', 18)}关键词类别<span class="sub" id="kwCatState">${state.kwCats.length ? `${state.kwCats.length} 个类别` : '未创建'}</span></button>
+      <button class="sheet-row" id="kwCatBtn">${icon('grid', 18)}关键词类别<span class="sub" id="kwCatState">${state.kwCats.length ? `本聊天室 ${state.kwCats.length} 个` : '未创建'}</span></button>
+      <button class="sheet-row" id="lazyCoverBtn">${icon('film', 18)}大视频先存后补封面<span class="sub" id="lazyCoverState">${lazyCoverOn() ? '已开启' : '已关闭'}</span></button>
+      ${SIDE_ICON_META.length ? `<button class="sheet-row" id="sideIconBtn">${icon('image', 18)}类型栏图标<span class="sub">${customSideIconCount() ? `${customSideIconCount()} 个已自定义` : '默认'}</span></button>` : ''}
     </div>
     <div class="group-title">数据</div>
     <div class="sheet-list">
       <button class="sheet-row" id="passcodeBtn">${icon('lock', 18)}密码锁<span class="sub" id="passcodeState">${hasPasscode() ? '已开启' : '未设置'}</span></button>
-      <button class="sheet-row" id="persistBtn">${icon('harddrive', 18)}存储保护<span class="sub" id="persistState">检查中</span></button>
+      <button class="sheet-row" id="privateBtn">${icon('lock', 18)}私密模式<span class="sub" id="privateState">${state.space === 'private' ? '已开启' : (hasPasscode() ? '未开启' : '需先设置密码')}</span></button>
+      <button class="sheet-row" id="trashBtn">${icon('trash', 18)}回收站<span class="sub">${state.trashCount ? `${state.trashCount} 项待清理` : '空'}</span></button>
+      <button class="sheet-row" id="exportAllBtn">${icon('downloadBox', 18)}导出全部数据<span class="sub">打包为 zip</span></button>
       <div class="sheet-row">${icon('key', 18)}关键词<span class="sub">${kws} 个</span></div>
     </div>
     <div class="settings-note">
       <b>数据存在哪里？</b><br>
-      ${noteHtml}${hasPasscode() ? '<br>密码锁只锁住界面，文件没有加密；忘记密码无法找回。' : ''}
+      ${noteHtml}<br>私密模式使用独立的数据空间，进入需要密码，与正常模式互不相通；重新打开 App 会回到正常模式。${hasPasscode() ? '<br>密码锁只锁住界面，文件没有加密；忘记密码无法找回。' : ''}
     </div>
     <div class="sheet-list">
-      <button class="sheet-row danger" id="wipeBtn">${icon('trash', 18)}清空全部影像<span class="sub">${state.items.length} 段</span></button>
+      <button class="sheet-row danger" id="wipeBtn">${icon('trash', 18)}清空${state.space === 'private' ? '私密空间' : '全部影像'}<span class="sub">${state.allItemCount || 0} 段 · 所有聊天室</span></button>
     </div>
     <div class="sheet-actions"><button class="btn ghost" data-close>关闭</button></div>
   `);
@@ -3354,8 +5152,7 @@ async function loadStorageUI() {
   const info = await storageInfo();
   const quotaEl = $('#storageQuota');
   const barEl = $('#storageBar');
-  const persistEl = $('#persistState');
-  if (!quotaEl || !barEl || !persistEl) return;
+  if (!quotaEl || !barEl) return;
 
   if (info.supported && info.usage) {
     const usedLabel = IS_APP ? '已用' : '浏览器已用';
@@ -3370,8 +5167,6 @@ async function loadStorageUI() {
       : (info.quota ? Math.min(100, Math.max(1.6, (info.usage / info.quota) * 100)) : 0);
     barEl.style.width = `${percent}%`;
   }
-
-  persistEl.textContent = info.persisted ? '已保护' : '未保护';
 }
 
 /* ------------------------------------------------------- 滑动方向 / 视频封面 */
@@ -3716,7 +5511,9 @@ async function openCoverPicker(id) {
       }
 
       await updateItem(id, { thumb });
+      const staleThumbUrl = dropThumbUrl(id);
       await refresh();
+      if (staleThumbUrl) URL.revokeObjectURL(staleThumbUrl);
       hideSheet();
       toast('封面已更新', 1800);
       haptic();
@@ -3730,10 +5527,11 @@ async function openCoverPicker(id) {
 }
 
 function openWipeConfirm() {
-  const count = state.items.length;
+  const count = state.allItemCount || 0;
   const groups = state.groups.length;
-  const totalSize = state.items.reduce((sum, item) => sum + (item.size || 0), 0);
+  const totalSize = state.allItemSize || 0;
   const keywords = keywordList().length;
+  const rooms = loadSideRooms().length;
 
   if (!count && !groups) {
     toast('现在没有影像可以清空', 1800);
@@ -3743,11 +5541,12 @@ function openWipeConfirm() {
   state.sheetItemId = null;
   showSheet(`
     <div class="sheet-head">
-      <h3>清空全部影像？</h3>
-      <p>删除后没有回收站，也无法恢复。</p>
+      <h3>清空${state.space === 'private' ? '私密空间' : '全部影像'}？</h3>
+      <p>主聊天室和全部 ${rooms} 个自建聊天室里的内容都会一起清空，没有回收站，也无法恢复。</p>
     </div>
     <div class="wipe-list">
       <div><span>影像</span><b>${count} 段 · ${fmtBytes(totalSize)}</b></div>
+      <div><span>聊天室</span><b>主聊天室 + ${rooms} 个</b></div>
       <div><span>关键词</span><b>${keywords} 个</b></div>
       <div><span>连接分组</span><b>${groups} 组</b></div>
     </div>
@@ -3763,8 +5562,8 @@ function openWipeConfirm() {
 }
 
 function openWipeFinal() {
-  const count = state.items.length;
-  const totalSize = state.items.reduce((sum, item) => sum + (item.size || 0), 0);
+  const count = state.allItemCount || 0;
+  const totalSize = state.allItemSize || 0;
 
   state.confirm = async () => {
     await clearAll();
@@ -3773,7 +5572,7 @@ function openWipeFinal() {
     hideSheet();
     await refresh();
     resetAttempts();
-    toast('已清空全部影像', 2400);
+    toast(`已清空${state.space === 'private' ? '私密空间' : '全部影像'}`, 2400);
     haptic();
   };
 
@@ -3822,9 +5621,36 @@ function bindEvents() {
   if (sizeBtn) sizeBtn.addEventListener('click', openMediaSizeSheet);
   $('#searchBtn').addEventListener('click', openSearch);
   $('#settingsBtn').addEventListener('click', openSettings);
+  $('#selectCancel').addEventListener('click', exitSelect);
+  selectAllBtn.addEventListener('click', () => {
+    if (state.items.length && state.selected.size >= state.items.length) state.selected.clear();
+    else state.items.forEach((item) => state.selected.add(item.id));
+    haptic();
+    paintSelection();
+  });
+  selectActions.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-sact]');
+    if (!btn || btn.disabled) return;
+    const act = btn.dataset.sact;
+    if (act === 'kw') openBatchKeywordEditor();
+    else if (act === 'export') exportSelected();
+    else if (act === 'delete') openBatchDeleteConfirm();
+  });
   attachBtn.addEventListener('click', openAddSheet);
   sendBtn.addEventListener('click', send);
   $('#clearPending').addEventListener('click', clearPending);
+
+  queueCancelBtn.addEventListener('click', () => {
+    if (!state.uploadQueue.length) return;
+    // 正在跑的那几条不能撤（文件还在读），只取消还在排队的
+    const keep = state.uploadQueue.filter((task) => task.running);
+    const drop = state.uploadQueue.filter((task) => !task.running);
+    for (const p of drop) URL.revokeObjectURL(p.url);
+    state.uploadQueue = keep;
+    renderQueue();
+    haptic();
+    toast(drop.length ? `已取消 ${drop.length} 项${keep.length ? `，正在存的 ${keep.length} 项会存完` : ''}` : '这些正在保存，等它们存完', 2000);
+  });
 
   fileInput.addEventListener('change', () => {
     markPickerClosed();
@@ -3848,6 +5674,56 @@ function bindEvents() {
   feed.addEventListener('click', (event) => {
     if (Date.now() < suppressClickUntil) {
       suppressClickUntil = 0;
+      return;
+    }
+    if (state.selectMode) {
+      const msg = event.target.closest('.msg[data-id], .msg[data-group]');
+      if (msg) toggleSelectMsg(msg);
+      return;
+    }
+    if (event.target.closest('[data-sideclearall]')) {
+      resetSideFilters();
+      applySideFilter();
+      return;
+    }
+
+    // 加载更早的内容：补一屏，并把当前看到的那条放回原来的位置
+    if (event.target.closest('[data-feedmore]')) {
+      const beforeTop = feed.scrollTop;
+      const beforeHeight = feed.scrollHeight;
+      const viewTop = feed.getBoundingClientRect().top;
+      let anchorId = '';
+      let anchorTop = 0;
+      for (const el of feed.querySelectorAll('.msg')) {
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom > viewTop + 2) {
+          anchorId = el.dataset.id || el.dataset.group || '';
+          anchorTop = rect.top;
+          break;
+        }
+      }
+
+      const prevBehavior = feed.style.scrollBehavior;
+      state.feedLimit = (Number(state.feedLimit) || FEED_PAGE) + FEED_PAGE;
+      renderFeed();
+      feed.style.scrollBehavior = 'auto';
+
+      let target = beforeTop + (feed.scrollHeight - beforeHeight);
+      if (anchorId) {
+        const again = feed.querySelector(`.msg[data-id="${anchorId}"], .msg[data-group="${anchorId}"]`);
+        if (again) target = beforeTop + (again.getBoundingClientRect().top - anchorTop);
+      }
+      feed.scrollTop = target;
+      // 图片解码后高度可能再变一点，下一帧补正
+      requestAnimationFrame(() => {
+        feed.style.scrollBehavior = 'auto';
+        if (Math.abs(feed.scrollTop - target) > 2) {
+          const drift = feed.scrollHeight - beforeHeight;
+          feed.scrollTop = Math.max(0, Math.min(beforeTop + drift, feed.scrollHeight - feed.clientHeight));
+        }
+      });
+      feed.style.scrollBehavior = prevBehavior;
+      haptic();
       return;
     }
     const emptyAdd = event.target.closest('[data-empty-add]');
@@ -3882,8 +5758,65 @@ function bindEvents() {
     if (chip) scrollToItem(chip.dataset.jump);
   });
 
+  // 顶部栏：聊天室 + 房内筛选
+  if (sideRail) {
+    sideRail.addEventListener('click', async (event) => {
+      if (event.target.closest('#sideRoomAdd')) {
+        state.roomDraftName = '';
+        state.roomDelArm = null;
+        openRoomSheet();
+        return;
+      }
+
+      const roomBtn = event.target.closest('[data-room]');
+      if (roomBtn) {
+        const id = roomBtn.dataset.room === 'home' ? null : roomBtn.dataset.room;
+        if (state.roomId === id) return;
+        // 离开前记住当前房间停在哪，回来时还原
+        state.roomScroll[state.roomId || 'home'] = feed.scrollTop;
+        state.roomId = id;
+        resetSideFilters();
+        haptic();
+        const saved = state.roomScroll[id || 'home'];
+        await refresh({ scroll: typeof saved === 'number' ? saved : 'bottom' });
+        return;
+      }
+
+      // 顶部栏现在只放聊天室；筛选入口（置顶 / 类别）已移除
+      const btn = event.target.closest('[data-side]');
+      if (!btn) return;
+      const kind = btn.dataset.side;
+
+      if (kind === 'pinned') {
+        state.sidePinned = !state.sidePinned;
+      } else if (kind === 'all') {
+        state.sideType = 'all';
+        state.sidePinned = false;
+        state.sideCat = null;
+      } else {
+        state.sideType = state.sideType === kind ? 'all' : kind;
+      }
+      haptic();
+      applySideFilter();
+    });
+  }
+
+  if (filterBar) {
+    filterBar.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-fclear]');
+      if (!btn) return;
+      const key = btn.dataset.fclear;
+      if (key === 'type') state.sideType = 'all';
+      else if (key === 'pinned') state.sidePinned = false;
+      else if (key === 'cat') state.sideCat = null;
+      haptic();
+      applySideFilter();
+    });
+  }
+
   // 长按弹出操作
   feed.addEventListener('pointerdown', (event) => {
+    if (state.selectMode) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     const el = event.target.closest('[data-open]');
     if (!el) return;
@@ -4058,9 +5991,62 @@ function bindEvents() {
 
   backdrop.addEventListener('click', hideSheet);
 
+  // 类型栏改名：输入框失焦或回车时保存
+  sheetBody.addEventListener('change', (event) => {
+    const roomInput = event.target.closest('[data-roomname]');
+    if (roomInput) {
+      const id = roomInput.dataset.roomname;
+      const rooms = loadSideRooms();
+      const room = rooms.find((r) => r.id === id);
+      if (!room) return;
+      const value = roomInput.value.trim().replace(/\s+/g, ' ').slice(0, 5);
+      if (!value) { roomInput.value = room.name; return; }
+      room.name = value;
+      saveSideRooms(rooms);
+      renderSideRail();
+      renderFilterBar();
+      toast('名字已更新', 1300);
+      return;
+    }
+
+    const input = event.target.closest('[data-iconname]');
+    if (!input) return;
+    const key = input.dataset.iconname;
+    const value = input.value.trim().replace(/\s+/g, ' ').slice(0, 5);
+    const map = loadSideNames();
+    if (!value || value === SIDE_DEFAULT_NAME[key]) delete map[key];
+    else map[key] = value;
+    saveSideNames(map);
+    applySideNames();
+    renderFilterBar();
+    input.value = sideName(key);
+    input.blur();
+    toast('名字已更新', 1300);
+  });
+
   sheetBody.addEventListener('click', async (event) => {
     if (event.target.closest('[data-close]')) {
       hideSheet();
+      return;
+    }
+
+    if (event.target.closest('[data-keeporiginals]')) {
+      const bridge = window.AndroidBridge;
+      if (bridge && typeof bridge.clearOriginals === 'function') bridge.clearOriginals();
+      hideSheet();
+      return;
+    }
+
+    if (event.target.closest('[data-deloriginals]')) {
+      const bridge = window.AndroidBridge;
+      hideSheet();
+      if (!bridge || typeof bridge.deleteOriginals !== 'function') {
+        toast('这个版本不支持自动删除，请到相册里手动删', 2400);
+        return;
+      }
+      haptic();
+      toast('请在系统弹窗里点「允许」', 3000);
+      bridge.deleteOriginals();
       return;
     }
 
@@ -4104,7 +6090,14 @@ function bindEvents() {
       const groupId = state.sheetGroupId;
       if (!groupId) return;
       const act = groupAction.dataset.gact;
-      if (act === 'add') {
+      if (act === 'select') {
+        startSelect(null);
+        const group = state.groups.find((item) => item.id === groupId);
+        if (group) {
+          group.itemIds.forEach((id) => state.selected.add(id));
+          paintSelection();
+        }
+      } else if (act === 'add') {
         openAddToGroupPicker(groupId);
       } else if (act === 'pin') {
         await toggleGroupPin(groupId);
@@ -4113,6 +6106,8 @@ function bindEvents() {
         openKeywordEditor(null, groupId);
       } else if (act === 'layout') {
         await toggleGroupLayout(groupId);
+      } else if (act === 'share') {
+        openGroupSharePicker(groupId);
       } else if (act === 'swap') {
         await swapGroup(groupId);
       } else if (act === 'unlink') {
@@ -4128,12 +6123,20 @@ function bindEvents() {
       const id = state.sheetItemId;
       if (!id) return;
       const kind = action.dataset.act;
+      if (kind === 'select') {
+        startSelect(id);
+        return;
+      }
       if (kind === 'info') {
         await openMediaInfo(id);
         return;
       }
       if (kind === 'connect') {
         openConnectPicker(id);
+        return;
+      }
+      if (kind === 'share') {
+        openSharePicker(id);
         return;
       }
       if (kind === 'pin') {
@@ -4151,6 +6154,37 @@ function bindEvents() {
       return;
     }
 
+    if (event.target.closest('#batchKwSave')) {
+      await saveBatchKeywords();
+      return;
+    }
+
+    if (event.target.closest('#trashBtn')) {
+      await openTrash();
+      return;
+    }
+
+    if (event.target.closest('#exportAllBtn')) {
+      openExportAllConfirm();
+      return;
+    }
+
+    if (event.target.closest('#trashRestoreAll')) {
+      await restoreAllTrash();
+      return;
+    }
+
+    if (event.target.closest('#trashEmpty')) {
+      openTrashEmptyConfirm();
+      return;
+    }
+
+    const restoreBtn = event.target.closest('[data-restore]');
+    if (restoreBtn) {
+      await restoreTrashItem(restoreBtn.dataset.restore);
+      return;
+    }
+
     if (event.target.closest('#editSave')) {
       await saveKeywords();
       return;
@@ -4161,6 +6195,157 @@ function bindEvents() {
       return;
     }
 
+    if (event.target.closest('#sideIconBtn')) {
+      openSideIconSheet();
+      return;
+    }
+
+    const iconPick = event.target.closest('[data-iconpick]');
+    if (iconPick) {
+      pickSideIcon(iconPick.dataset.iconpick);
+      return;
+    }
+
+    const iconReset = event.target.closest('[data-iconreset]');
+    if (iconReset) {
+      const map = loadSideIcons();
+      delete map[iconReset.dataset.iconreset];
+      saveSideIcons(map);
+      applySideIcons();
+      openSideIconSheet();
+      toast('已恢复默认图标', 1400);
+      haptic();
+      return;
+    }
+
+    if (event.target.closest('#sideIconResetAll')) {
+      localStorage.removeItem(SIDE_ICON_KEY);
+      applySideIcons();
+      openSideIconSheet();
+      toast('已全部恢复默认', 1500);
+      haptic();
+      return;
+    }
+
+    if (event.target.closest('#sideNameResetAll')) {
+      localStorage.removeItem(SIDE_NAME_KEY);
+      applySideNames();
+      renderFilterBar();
+      openSideIconSheet();
+      toast('名字已全部恢复默认', 1500);
+      haptic();
+      return;
+    }
+
+    if (event.target.closest('#roomCreate')) {
+      const nameBox = document.querySelector('#roomNewName');
+      const name = (nameBox ? nameBox.value : '').trim().replace(/\s+/g, ' ').slice(0, 5);
+
+      if (!name) { toast('先给聊天室起个名字', 1600); nameBox?.focus(); return; }
+
+      const rooms = loadSideRooms();
+      if (rooms.length >= 12) { toast('最多 12 个聊天室', 1700); return; }
+      if (rooms.some((r) => r.name === name)) { toast('已经有同名聊天室了', 1600); return; }
+
+      const id = `room-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      rooms.push({ id, name, createdAt: Date.now() });
+      if (!saveSideRooms(rooms)) { toast('保存失败，换个名字再试', 1700); return; }
+
+      state.roomDraftName = '';
+      state.roomId = id;
+      resetSideFilters();
+      hideSheet();
+      await refresh({ scroll: 'bottom' });
+      toast(`已创建「${name}」，这里发的内容只有这个聊天室能看到`, 2400);
+      haptic();
+      return;
+    }
+
+    const roomDel = event.target.closest('[data-roomdel]');
+    if (roomDel) {
+      const id = roomDel.dataset.roomdel;
+      // 第一次点先确认，避免误删房间名
+      if (state.roomDelArm !== id) {
+        state.roomDelArm = id;
+        openRoomSheet();
+        setTimeout(() => {
+          if (state.roomDelArm === id) {
+            state.roomDelArm = null;
+            if (!sheetBody.hidden && document.querySelector('[data-roomdel]')) openRoomSheet();
+          }
+        }, 3000);
+        return;
+      }
+
+      state.roomDelArm = null;
+      const rooms = loadSideRooms().filter((r) => r.id !== id);
+      saveSideRooms(rooms);
+
+      // 房间里的内容不删，整体挪回主聊天室
+      const allItems = await listItems();
+      for (const item of allItems) {
+        if (item.roomId === id) await updateItem(item.id, { roomId: null });
+      }
+      const allGroups = await listGroups();
+      for (const group of allGroups) {
+        if (group.roomId === id) await updateGroup(group.id, { roomId: null });
+      }
+
+      // 这个房间的关键词类别也一并回主聊天室，重名自动加序号，避免丢掉整理好的分类
+      const allCats = await listKwCats();
+      const homeNames = new Set(allCats.filter((c) => (c.roomId || null) === null).map((c) => c.name));
+      for (const cat of allCats) {
+        if ((cat.roomId || null) !== id) continue;
+        let name = cat.name;
+        let n = 2;
+        while (homeNames.has(name)) { name = `${cat.name}${n}`; n += 1; }
+        homeNames.add(name);
+        await updateKwCat(cat.id, { roomId: null, name });
+      }
+
+      if (state.roomId === id) state.roomId = null;
+      await refresh({ scroll: 'bottom' });
+      openRoomSheet();
+      toast('聊天室已删除，里面的内容已回到主聊天室', 2200);
+      haptic();
+      return;
+    }
+
+    const shareModeBtn = event.target.closest('[data-sharemode]');
+    if (shareModeBtn) {
+      const mode = shareModeBtn.dataset.sharemode === 'move' ? 'move' : 'copy';
+      if (mode !== state.shareMode) {
+        state.shareMode = mode;
+        if (state.sheetGroupId) {
+          const group = state.groups.find((g) => g.id === state.sheetGroupId);
+          showShareSheet({
+            title: group?.keywords?.[0] || '连接的影像',
+            kind: 'group',
+            count: group ? group.itemIds.length : 0,
+          });
+        } else {
+          const item = state.items.find((i) => i.id === state.sheetItemId);
+          const title = (item?.keywords && item.keywords[0]) || (item?.type === 'video' ? '这段视频' : item?.type === 'file' ? '这个文件' : '这张照片');
+          showShareSheet({ title, kind: 'item' });
+        }
+        haptic();
+      }
+      return;
+    }
+
+    const shareTo = event.target.closest('[data-shareto]');
+    if (shareTo) {
+      const target = shareTo.dataset.shareto === 'home' ? null : shareTo.dataset.shareto;
+      const moving = state.shareMode === 'move';
+      if (shareTo.dataset.sharekind === 'group' && state.sheetGroupId) {
+        await (moving ? moveGroupToRoom : copyGroupToRoom)(state.sheetGroupId, target);
+      } else if (state.sheetItemId) {
+        await (moving ? moveItemToRoom : copyItemToRoom)(state.sheetItemId, target);
+      }
+      return;
+    }
+
+    
     if (event.target.closest('#kwCatCreate')) {
       await kwCatCreate();
       return;
@@ -4235,6 +6420,15 @@ function bindEvents() {
       return;
     }
 
+    if (event.target.closest('#lazyCoverBtn')) {
+      const next = !lazyCoverOn();
+      setLazyCover(next);
+      haptic();
+      openSettings();
+      toast(next ? `已开启：超过 ${fmtBytes(LAZY_COVER_BYTES)} 的视频会先存好再补封面` : '已关闭：视频保存时就生成封面', 2600);
+      return;
+    }
+
     const sizeChoice = event.target.closest('[data-size]');
     if (sizeChoice) {
       setMediaSize(sizeChoice.dataset.size);
@@ -4270,21 +6464,27 @@ function bindEvents() {
         toast(autoLockEnabled() ? '离开 15 秒后自动锁定' : '已关闭自动锁定', 1800);
       } else if (action === 'off') {
         openVerifyLock('关闭密码锁前，先输入当前密码', async () => {
+          const wasPrivate = state.space === 'private';
+          if (wasPrivate && !(await activateSpace('normal'))) return;
           removePasscode();
           resetAttempts();
-          toast('密码锁已关闭', 2000);
+          toast(wasPrivate ? '密码锁已关闭，已返回正常模式' : '密码锁已关闭', 2000);
           openSettings();
         });
       }
       return;
     }
 
-    if (event.target.closest('#persistBtn')) {
-      const btn = event.target.closest('#persistBtn');
-      btn.disabled = true;
-      const ok = await requestPersist();
-      toast(ok ? '已锁定，浏览器不会自动清理' : '浏览器暂未授予锁定权限', 2200);
-      loadStorageUI();
+    if (event.target.closest('#privateBtn')) {
+      if (state.space === 'private') {
+        await exitPrivateMode();
+        return;
+      }
+      if (!hasPasscode()) {
+        openPasscodeSetup(() => enterPrivateMode());
+        return;
+      }
+      openVerifyLock('进入私密模式前，先输入密码', () => enterPrivateMode());
       return;
     }
 
@@ -4343,6 +6543,10 @@ window.__handleBack = handleBackNavigation;
 
 /* ------------------------------------------------------------------ 启动 */
 async function boot() {
+  captureSideIconDefaults();
+  applySideIcons();
+  applySideNames();
+
   if (hasPasscode()) {
     state.locked = true;
     openLockScreen('unlock');
@@ -4352,6 +6556,14 @@ async function boot() {
   bindEvents();
   applyMediaSize();
   updateSendBtn();
+
+  try {
+    const purged = await purgeExpiredTrash(TRASH_KEEP_DAYS);
+    if (purged) console.info(`回收站已清理 ${purged} 项过期内容`);
+  } catch (err) { /* 清理失败不影响使用 */ }
+
+  // 回到上次离开时所在的聊天室
+  restoreCurrentRoom();
 
   try {
     await refresh();
@@ -4364,6 +6576,9 @@ async function boot() {
     </div>`;
     toast('本地数据库不可用', 3200);
   }
+
+  // 上次没补完的封面，空闲时接着补（一次两条，慢慢来）
+  setTimeout(() => { backfillCovers(2); }, 4000);
 }
 
 boot();

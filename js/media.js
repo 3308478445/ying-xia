@@ -158,7 +158,7 @@ export async function analyzeVideo(file) {
   const info = { width: 0, height: 0, duration: 0, thumb: null };
 
   try {
-    await waitEvent(video, 'loadedmetadata', 10000);
+    await waitEvent(video, 'loadedmetadata', 20000);
     info.width = video.videoWidth || 0;
     info.height = video.videoHeight || 0;
     info.duration = await resolveDuration(video);
@@ -166,11 +166,11 @@ export async function analyzeVideo(file) {
     // 视频封面：取总时长正中间的一帧
     try {
       if (video.readyState < 2) {
-        await waitEvent(video, 'loadeddata', 8000);
+        await waitEvent(video, 'loadeddata', 12000);
       }
       if (info.duration > 0.3) {
         video.currentTime = info.duration / 2;
-        await waitEvent(video, 'seeked', 15000);
+        await waitEvent(video, 'seeked', 25000);
       }
       info.thumb = await drawThumb(video, info.width, info.height);
     } catch (err) {

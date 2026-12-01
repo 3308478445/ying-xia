@@ -1,4 +1,5 @@
 /* 本地数据库：IndexedDB
+   - 正常模式与私密模式各用一个独立的库，互不相通
    - items：元数据 + 缩小后的缩略图（列表读取很轻）
    - media：原始视频 / 图片 Blob（只在打开详情时读取）
    - groups：连接分组（两段及以上共用关键词）
@@ -6,9 +7,31 @@
    所有数据仅保存在当前浏览器，不会发起任何网络请求。 */
 
 const DB_NAME = 'yingxia-vault';
+const PRIVATE_DB_NAME = 'yingxia-vault-private';
 const DB_VERSION = 3;
+const TRASH_DAYS = 7;
 
+let activeName = DB_NAME;
 let dbPromise = null;
+
+export function databaseName(space) {
+  return space === 'private' ? PRIVATE_DB_NAME : DB_NAME;
+}
+
+/* 切换数据空间：先关闭旧连接，再让后续操作打开新库 */
+export async function switchSpace(space) {
+  const name = databaseName(space);
+  if (name === activeName) return;
+
+  if (dbPromise) {
+    try {
+      const db = await dbPromise;
+      db.close();
+    } catch (err) { /* 连接本来就没打开成功，忽略 */ }
+  }
+  dbPromise = null;
+  activeName = name;
+}
 
 export function openDB() {
   if (dbPromise) return dbPromise;
@@ -16,7 +39,7 @@ export function openDB() {
   dbPromise = new Promise((resolve, reject) => {
     let req;
     try {
-      req = indexedDB.open(DB_NAME, DB_VERSION);
+      req = indexedDB.open(activeName, DB_VERSION);
     } catch (err) {
       reject(err);
       return;
@@ -68,11 +91,21 @@ function request(req) {
   });
 }
 
+/* 影像流只读取未删除的记录，已删除的进回收站 */
 export async function listItems() {
   const db = await openDB();
   const tx = db.transaction('items', 'readonly');
   const all = await request(tx.objectStore('items').getAll());
-  return Array.isArray(all) ? all : [];
+  return (Array.isArray(all) ? all : []).filter((item) => item && !item.deletedAt);
+}
+
+export async function listDeletedItems() {
+  const db = await openDB();
+  const tx = db.transaction('items', 'readonly');
+  const all = await request(tx.objectStore('items').getAll());
+  return (Array.isArray(all) ? all : [])
+    .filter((item) => item && item.deletedAt)
+    .sort((a, b) => b.deletedAt - a.deletedAt);
 }
 
 export async function getItem(id) {
@@ -151,6 +184,51 @@ export async function deleteItem(id) {
   await done(tx);
 }
 
+/* 软删除：记录 deletedAt，原文件暂时留在 media 里，便于恢复 */
+export async function softDeleteItem(id, deletedAt = Date.now()) {
+  const db = await openDB();
+  const tx = db.transaction('items', 'readwrite');
+  const store = tx.objectStore('items');
+  const current = await request(store.get(id));
+  if (!current) return null;
+  const next = Object.assign({}, current, { deletedAt, pinned: false, pinnedAt: 0 });
+  store.put(next);
+  await done(tx);
+  return next;
+}
+
+export async function restoreItem(id) {
+  const db = await openDB();
+  const tx = db.transaction('items', 'readwrite');
+  const store = tx.objectStore('items');
+  const current = await request(store.get(id));
+  if (!current) return null;
+  const next = Object.assign({}, current, { deletedAt: 0 });
+  store.put(next);
+  await done(tx);
+  return next;
+}
+
+/* 清掉回收站里超过保留期的记录，返回清理数量 */
+export async function purgeExpiredTrash(days = TRASH_DAYS) {
+  const db = await openDB();
+  const tx = db.transaction('items', 'readonly');
+  const all = await request(tx.objectStore('items').getAll());
+  const cutoff = Date.now() - days * 86400000;
+  const expired = (Array.isArray(all) ? all : [])
+    .filter((item) => item && item.deletedAt && item.deletedAt < cutoff)
+    .map((item) => item.id);
+  if (!expired.length) return 0;
+
+  const tx2 = db.transaction(['items', 'media'], 'readwrite');
+  for (const id of expired) {
+    tx2.objectStore('items').delete(id);
+    tx2.objectStore('media').delete(id);
+  }
+  await done(tx2);
+  return expired.length;
+}
+
 export async function listKwCats() {
   const db = await openDB();
   const tx = db.transaction('kwcats', 'readonly');
@@ -195,8 +273,36 @@ export async function clearAll() {
   await done(tx);
 }
 
+/* 忘记密码时使用：连私密空间一起销毁，避免重设密码后私密内容被重新打开 */
+export async function resetAllSpaces() {
+  if (dbPromise) {
+    try {
+      const db = await dbPromise;
+      db.close();
+    } catch (err) { /* 忽略 */ }
+  }
+  dbPromise = null;
+  activeName = DB_NAME;
+
+  for (const name of [DB_NAME, PRIVATE_DB_NAME]) {
+    await new Promise((resolve) => {
+      let req;
+      try {
+        req = indexedDB.deleteDatabase(name);
+      } catch (err) {
+        resolve();
+        return;
+      }
+      const finish = () => resolve();
+      req.onsuccess = finish;
+      req.onerror = finish;
+      req.onblocked = finish;
+    });
+  }
+}
+
 export async function storageInfo() {
-  const info = { usage: 0, quota: 0, persisted: false, supported: false };
+  const info = { usage: 0, quota: 0, supported: false };
   if (!navigator.storage || !navigator.storage.estimate) return info;
   info.supported = true;
   try {
@@ -204,17 +310,5 @@ export async function storageInfo() {
     info.usage = est.usage || 0;
     info.quota = est.quota || 0;
   } catch (err) { /* 忽略统计失败 */ }
-  try {
-    if (navigator.storage.persisted) info.persisted = await navigator.storage.persisted();
-  } catch (err) { /* 忽略 */ }
   return info;
-}
-
-export async function requestPersist() {
-  if (!navigator.storage || !navigator.storage.persist) return false;
-  try {
-    return await navigator.storage.persist();
-  } catch (err) {
-    return false;
-  }
 }

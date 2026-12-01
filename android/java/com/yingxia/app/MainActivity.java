@@ -45,11 +45,16 @@ public class MainActivity extends Activity {
 
     private static final String APP_HOST = "appassets.local";
     private static final int REQ_FILE = 1001;
+    private static final int REQ_DELETE = 1002;
 
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
+
+    /* 本次选择文件时拿到的原始地址。导入完成后如果用户要「移动」，
+       就靠这些 uri 发起系统删除请求（相册里的内容才能删，文件管理里的不行） */
+    private final ArrayList<Uri> pickedUris = new ArrayList<>();
 
     private OutputStream exportStream;
     private Uri exportUri;
@@ -228,9 +233,72 @@ public class MainActivity extends Activity {
             }
             fileCallback.onReceiveValue(uris);
             fileCallback = null;
+
+            pickedUris.clear();
+            if (uris != null) {
+                for (Uri uri : uris) {
+                    if (uri != null) pickedUris.add(uri);
+                }
+            }
+            return;
+        }
+        if (requestCode == REQ_DELETE) {
+            boolean deleted = resultCode == RESULT_OK;
+            if (deleted) pickedUris.clear();
+            notifyDeleteResult(deleted);
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    /* ------------------------------------------------------- 导入后的「移动」 */
+    /* 网页本身没有权限删本地文件，所以由原生层发起系统删除请求：
+       用户在系统弹窗里点「允许」才真的删，删掉的会进相册回收站（约 30 天可恢复） */
+
+    private boolean isMediaUri(Uri uri) {
+        return uri != null && "media".equals(uri.getAuthority());
+    }
+
+    private void notifyDeleteResult(boolean ok) {
+        if (webView == null) {
+            return;
+        }
+        webView.evaluateJavascript(
+                "window.__yingxiaDeleteResult && window.__yingxiaDeleteResult(" + (ok ? "true" : "false") + ")",
+                null);
+    }
+
+    private void requestDeleteOriginals() {
+        if (pickedUris.isEmpty()) {
+            notifyDeleteResult(false);
+            return;
+        }
+
+        ArrayList<Uri> targets = new ArrayList<>();
+        for (Uri uri : pickedUris) {
+            if (isMediaUri(uri)) targets.add(uri);
+        }
+
+        if (targets.isEmpty()) {
+            Toast.makeText(this, "这些文件不在相册里，需要到「文件管理」里自己删", Toast.LENGTH_LONG).show();
+            notifyDeleteResult(false);
+            return;
+        }
+
+        if (android.os.Build.VERSION.SDK_INT < 30) {
+            Toast.makeText(this, "这台手机的安卓版本不支持自动删除，请在相册里手动删除", Toast.LENGTH_LONG).show();
+            notifyDeleteResult(false);
+            return;
+        }
+
+        try {
+            android.app.PendingIntent request =
+                    MediaStore.createDeleteRequest(getContentResolver(), targets);
+            startIntentSenderForResult(request.getIntentSender(), REQ_DELETE, null, 0, 0, 0);
+        } catch (Exception err) {
+            Toast.makeText(this, "发起删除失败：" + err.getMessage(), Toast.LENGTH_LONG).show();
+            notifyDeleteResult(false);
+        }
     }
 
     @Override
@@ -248,8 +316,7 @@ public class MainActivity extends Activity {
                 });
     }
 
-    private void hideCustomView() {
-        if (customView == null) {
+    private void hideCustomView() {        if (customView == null) {
             return;
         }
         FrameLayout content = findViewById(android.R.id.content);
@@ -320,6 +387,28 @@ public class MainActivity extends Activity {
     }
 
     public class Bridge {
+
+        /** 本次选择里还有几个原文件能被删（只有相册里的媒体才算） */
+        @JavascriptInterface
+        public String pendingOriginals() {
+            int deletable = 0;
+            for (Uri uri : pickedUris) {
+                if (isMediaUri(uri)) deletable += 1;
+            }
+            return "{\"total\":" + pickedUris.size() + ",\"deletable\":" + deletable + "}";
+        }
+
+        /** 用户选「先留着」：这次的选择作废，免得下次误删 */
+        @JavascriptInterface
+        public void clearOriginals() {
+            pickedUris.clear();
+        }
+
+        /** 用户选「删掉原文件」：交给系统弹窗确认后再删，App 自己不直接删 */
+        @JavascriptInterface
+        public void deleteOriginals() {
+            runOnUiThread(() -> requestDeleteOriginals());
+        }
 
         @JavascriptInterface
         public boolean beginExport(String name, String mime) {

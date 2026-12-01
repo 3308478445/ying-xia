@@ -40,37 +40,85 @@
       </div>
     </header>
 
-    <div class="pinrail" id="pinrail" hidden>
-      <span class="pinrail-label">
-        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3h5l-.7 7 3.7 3v1.5H6.5V13l3.7-3-.7-7Z"/><path d="M12 14.5V21"/></svg>
-        置顶
-      </span>
-      <div class="pinrail-scroll" id="pinrailScroll"></div>
+    <div class="select-top" id="selectTop" hidden>
+      <button class="link-btn" id="selectCancel">取消</button>
+      <b id="selectCount">选择影像</b>
+      <button class="link-btn" id="selectAll">全选</button>
     </div>
 
-    <main class="feed" id="feed" aria-live="polite"></main>
+    <div class="workspace">
+      
 
-    <div class="composer" id="composer">
-      <div class="kw-suggest" id="kwSuggest" hidden></div>
-      <div class="pending" id="pending" hidden>
-        <div class="pending-head">
-          <span id="pendingCount">已选 0 项</span>
-          <button id="clearPending" class="link-btn">清空</button>
+      <div class="main-col">
+        <nav class="roombar" id="sideRail" aria-label="聊天室">
+          <div class="rb-scroll">
+          <button type="button" class="side-item side-room on" data-room="home" aria-label="主聊天室">
+            <span class="si-ic"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5C4 5.1 5.1 4 6.5 4h11C18.9 4 20 5.1 20 6.5v7c0 1.4-1.1 2.5-2.5 2.5H9l-4.2 3.4c-.5.4-.8.2-.8-.4V6.5Z"/></svg></span>
+            <span class="si-label">主聊天室</span>
+            <em class="si-count">0</em>
+          </button>
+          <div class="side-rooms" id="sideRooms"></div>
+          <button type="button" class="side-add" id="sideRoomAdd">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>聊天室</span>
+          </button>
+          </div>
+        </nav>
+        <div class="pinrail" id="pinrail" hidden>
+          <span class="pinrail-label">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3h5l-.7 7 3.7 3v1.5H6.5V13l3.7-3-.7-7Z"/><path d="M12 14.5V21"/></svg>
+            置顶
+          </span>
+          <div class="pinrail-scroll" id="pinrailScroll"></div>
         </div>
-        <div class="pending-strip" id="pendingStrip"></div>
-      </div>
-      <div class="composer-row">
-        <button class="attach-btn" id="attachBtn" aria-label="添加照片或视频">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        </button>
-        <div class="kw-field" id="kwField" data-placeholder="关键词，如：海边 日落">
-          <div class="kw-chips" id="kwChips"></div>
-          <input id="kwInput" type="text" placeholder="关键词，如：海边 日落" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="关键词">
+
+        <div class="filterbar" id="filterBar" hidden></div>
+
+        <main class="feed" id="feed" aria-live="polite"></main>
+
+        <div class="composer" id="composer">
+          <div class="kw-suggest" id="kwSuggest" hidden></div>
+          <div class="queue-bar" id="queueBar" hidden>
+            <span class="qb-spin" aria-hidden="true"></span>
+            <span class="qb-text" id="queueText">正在保存…</span>
+            <button type="button" class="qb-cancel" id="queueCancel">全部取消</button>
+          </div>
+          <div class="pending" id="pending" hidden>
+            <div class="pending-head">
+              <span id="pendingCount">已选 0 项</span>
+              <button id="clearPending" class="link-btn">清空</button>
+            </div>
+            <div class="pending-strip" id="pendingStrip"></div>
+          </div>
+          <div class="composer-row">
+            <button class="attach-btn" id="attachBtn" aria-label="添加照片或视频">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+            <div class="kw-field" id="kwField" data-placeholder="关键词，如：海边 日落">
+              <div class="kw-chips" id="kwChips"></div>
+              <input id="kwInput" type="text" placeholder="关键词，如：海边 日落" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" aria-label="关键词">
+            </div>
+            <button class="send-btn" id="sendBtn" disabled aria-label="保存">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            </button>
+          </div>
         </div>
-        <button class="send-btn" id="sendBtn" disabled aria-label="保存">
-          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
-        </button>
       </div>
+    </div>
+
+    <div class="select-actions" id="selectActions" hidden>
+      <button class="select-act" data-sact="kw" disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12.5 12.5 20 4 11.5V4h7.5L20 12.5Z"/><circle cx="8.2" cy="8.2" r="1.3"/></svg>
+        <span>关键词</span>
+      </button>
+      <button class="select-act" data-sact="export" disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10M8 9.5l4 4 4-4"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>
+        <span>导出</span>
+      </button>
+      <button class="select-act danger" data-sact="delete" disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7"/><path d="M10 11v5M14 11v5"/></svg>
+        <span>删除</span>
+      </button>
     </div>
 
     <section class="overlay search-view" id="searchView" hidden aria-label="搜索影像">

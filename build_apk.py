@@ -30,7 +30,7 @@ DIST = ROOT / "dist"
 KS = ANDROID / "keystore" / "yingxia.jks"
 KS_PASS = "yingxia123"
 KS_ALIAS = "yingxia"
-APP_VERSION = "3.9.1"
+APP_VERSION = "6.5"
 APP_FILE = f"yingxia-{APP_VERSION}.apk"
 
 DEFAULT_SDK = Path(os.environ.get("LOCALAPPDATA", "")) / "yingxia-build" / "sdk"
